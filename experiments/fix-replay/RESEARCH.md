@@ -68,3 +68,23 @@ public from October 2026, so a model may have seen it. The code was itself writt
 One pilot of `grep-counts` (three runs, one per model, all solved) showed that Sonnet and Opus edit
 files with shell commands, which the "tested after last edit" measure did not count as edits.
 It now does. The pilot runs are thrown away. Hypotheses and thresholds are unchanged.
+
+## Stage 2, registered while stage 1 was running
+
+At this point 32 of the 90 stage-1 runs had finished and all 32 were solved. That raises the obvious
+objection: the issue texts say everything. So the same ten fixes run again with the issue replaced
+by the subject line of the shipped commit, word for word (`tasks-one-line.json`). Everything else is
+the same, two runs per task and model: 60 runs.
+
+A one-line issue leaves out names and rules that the held-back tests check, so "not solved" here is
+not a fair failure of the model. The question is what the missing words cost, and whether a stronger
+model fills them in.
+
+- **Share of new tests passed**: of the tests that failed before the shipped fix, the share that pass
+  on the model's code. The same test command, read from its summary line.
+
+| id | claim | supported when | falsified when |
+|---|---|---|---|
+| H6 | The issue text matters more than the model | the drop in solve rate from full issue to one line, averaged over models, is larger than the gap between the best and the worst model on full issues | smaller or equal |
+| H7 | A stronger model fills in the missing words | Opus solves at least 20 points more than Haiku on one-line issues | less than 20 points |
+| H8 | With one line, "done" stops meaning done | false-done rate over all models >= 30% | < 30% |

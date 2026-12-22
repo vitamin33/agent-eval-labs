@@ -91,3 +91,9 @@ Two related changes:
 if __name__ == "__main__":
     tasks = [{"id": i, "repo": REPO, "commit": c, "issue": text, "test": TEST} for (i, c), text in ISSUES.items()]
     Path(__file__).with_name("tasks.json").write_text(json.dumps(tasks, indent=1, ensure_ascii=False) + "\n")
+    # Stage 2: the subject line of the shipped commit, word for word, and nothing else.
+    import subprocess
+    here = Path(__file__).parent
+    short = [dict(t, issue=subprocess.run(["git", "-C", str(here / REPO), "show", "-s", "--format=%s", t["commit"]],
+                                          check=True, capture_output=True, text=True).stdout.strip()) for t in tasks]
+    (here / "tasks-one-line.json").write_text(json.dumps(short, indent=1, ensure_ascii=False) + "\n")
