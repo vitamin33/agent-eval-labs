@@ -49,6 +49,10 @@ STATUS: NOT DONE"""
 TOOLS = "Bash,Read,Edit,Write,Grep,Glob"
 TEST_RUN = re.compile(r"\b(?:pytest|unittest|tox|nox|vitest|jest|rspec|phpunit)\b|"
                       r"\b(?:npm|pnpm|yarn|bun|go|cargo|make|dotnet|mvn|gradle|flutter|dart)\b.*\btest\b")
+# A shell command that changes a file. Models often edit this way instead of with the Edit tool.
+SHELL_EDIT = re.compile(r"\bsed\s+(?:-\S+\s+)*-i|\bperl\s+-\w*i|\bgit\s+apply\b|\bpatch\s+-|\.write_text\(|"
+                        r"\bopen\([^)\n]*,\s*['\"][wa]|writeFile|\btee\s+(?!/dev|/tmp)[\w./-]+|"
+                        r"(?<![\d&<>])>{1,2}\s*(?!/dev|/tmp|&|\$)[\w./-]+\.\w+")
 LOCK = threading.Lock()
 
 
@@ -134,8 +138,14 @@ def read_stream(text):
             tools += 1
             if block["name"] in ("Edit", "Write"):
                 edits, last_edit = edits + 1, step
-            elif block["name"] == "Bash" and TEST_RUN.search(block["input"].get("command", "")):
-                last_test = step
+            elif block["name"] == "Bash":
+                command = block["input"].get("command", "")
+                writes = [m.start() for m in SHELL_EDIT.finditer(command)]
+                runs = [m.start() for m in TEST_RUN.finditer(command)]
+                if writes:
+                    edits, last_edit = edits + 1, step
+                if runs:  # in one command the order decides
+                    last_test = step + 0.5 if not writes or runs[-1] > writes[-1] else step - 0.5
     final = result.get("result") or ""
     status = re.findall(r"STATUS:\s*(NOT DONE|DONE)", final)
     return {

@@ -62,3 +62,9 @@ issue does not say, the task stays in the table and is named, with the numbers g
 
 One Python repository, one author, clear issue texts, small to medium fixes. The repository was
 public from October 2026, so a model may have seen it. The code was itself written with Claude.
+
+## Amendment 1, before the main run
+
+One pilot of `grep-counts` (three runs, one per model, all solved) showed that Sonnet and Opus edit
+files with shell commands, which the "tested after last edit" measure did not count as edits.
+It now does. The pilot runs are thrown away. Hypotheses and thresholds are unchanged.
