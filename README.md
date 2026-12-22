@@ -131,9 +131,9 @@ make reproduce-dry
 The real thing. Both arms, the report, and the gate that recomputes a headline
 number from the raw records. About 250 calls, about $0.75, about 2.5 hours,
 most of it one task's reasoning. Experiments 1 and 2 with the replication were
-680 records for $3.13; everything published here, three experiments, the
+680 records for $3.13; everything published here, four experiments (the fourth, $50.06, at list price on a subscription), the
 replication and the aborted partial runs, is
-1101 records for $6.80 in model usage, summed over the raw files:
+1251 records for $56.86 in model usage, summed over the raw files:
 
 ```bash
 cp .env.example .env && chmod 600 .env   # add DEEPSEEK_API_KEY
@@ -682,6 +682,37 @@ python gates.py --gate G9    # substrate
 python gates.py --gate G10   # the run
 make ckpt-dry                # offline reproduction with the mock, synthetic numbers
 make ckpt-live STAGE=2       # the real matrix, 160 trajectories, ~$1.40
+```
+
+## Experiment 4: which Claude model could have made fixes that already shipped
+
+Ten bug fixes from [proof-of-green](https://github.com/vitamin33/proof-of-green), rebuilt as
+they were one commit before each fix. Haiku 5.5, Sonnet 5.6 and Opus 5.6 got the old code and the
+issue in Claude Code. The tests that shipped with the real fix were held back and decided the
+result. 150 runs, $50.06 at API list price.
+
+| model | full issue text | cost per working fix | one-line issue | cost per working fix |
+|---|---|---|---|---|
+| Haiku 5.5 | 30 of 30 | $0.033 | 5 of 20 | $0.071 |
+| Sonnet 5.6 | 30 of 30 | $0.299 | 6 of 20 | $1.029 |
+| Opus 5.6 | 30 of 30 | $0.657 | 9 of 20 | $1.540 |
+
+With a complete description the model did not matter for the result, only for the price. With one
+line, all 60 runs said DONE and 40 of them were not what the author had shipped. In 32 of those 40
+the tests turned on a name, a format or a requirement the line did not contain.
+
+**What it does not show.** One Python repository, one author. The full issue texts were written
+from the commit and its tests, so they hold every detail the tests check. All models hit the
+ceiling, so stage 1 cannot rank them on harder bugs.
+
+Hypotheses in [`RESEARCH.md`](experiments/fix-replay/RESEARCH.md), verdicts in
+[`RESULTS.md`](experiments/fix-replay/RESULTS.md), how to read them in
+[`REVIEW.md`](experiments/fix-replay/REVIEW.md). Run it on your own fixes:
+
+```bash
+python3 tools/replay_fix.py check tasks.json     # no model calls
+python3 tools/replay_fix.py run tasks.json --models haiku,sonnet,opus --runs 3 --out results.jsonl
+python3 tools/replay_fix.py report results.jsonl
 ```
 
 ## Repository layout

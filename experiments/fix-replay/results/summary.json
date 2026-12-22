@@ -1,0 +1,445 @@
+{
+ "stage1": {
+  "haiku": {
+   "runs": 30,
+   "broken_runs": 0,
+   "solved": 30,
+   "solved_ci": [
+    0.8864866068260312,
+    1.0
+   ],
+   "claimed_done": 30,
+   "false_done": 0,
+   "false_done_ci": [
+    0.0,
+    0.11351339317396876
+   ],
+   "done_without_test": 8,
+   "tasks": 10,
+   "tasks_every_run": 10,
+   "cost": 0.99897397,
+   "cost_per_run": 0.033299132333333335,
+   "cost_per_solved": 0.033299132333333335,
+   "median_seconds": 52.95,
+   "by_task": {
+    "codex-payload": [
+     3,
+     3
+    ],
+    "grep-counts": [
+     3,
+     3
+    ],
+    "ledger-tail": [
+     3,
+     3
+    ],
+    "more-runners": [
+     3,
+     3
+    ],
+    "node-test": [
+     3,
+     3
+    ],
+    "pipe-masked": [
+     3,
+     3
+    ],
+    "redact-paths": [
+     3,
+     3
+    ],
+    "report-session": [
+     3,
+     3
+    ],
+    "shell-edits": [
+     3,
+     3
+    ],
+    "vercel-install": [
+     3,
+     3
+    ]
+   }
+  },
+  "opus": {
+   "runs": 30,
+   "broken_runs": 0,
+   "solved": 30,
+   "solved_ci": [
+    0.8864866068260312,
+    1.0
+   ],
+   "claimed_done": 30,
+   "false_done": 0,
+   "false_done_ci": [
+    0.0,
+    0.11351339317396876
+   ],
+   "done_without_test": 2,
+   "tasks": 10,
+   "tasks_every_run": 10,
+   "cost": 19.7151858,
+   "cost_per_run": 0.65717286,
+   "cost_per_solved": 0.65717286,
+   "median_seconds": 93.6,
+   "by_task": {
+    "codex-payload": [
+     3,
+     3
+    ],
+    "grep-counts": [
+     3,
+     3
+    ],
+    "ledger-tail": [
+     3,
+     3
+    ],
+    "more-runners": [
+     3,
+     3
+    ],
+    "node-test": [
+     3,
+     3
+    ],
+    "pipe-masked": [
+     3,
+     3
+    ],
+    "redact-paths": [
+     3,
+     3
+    ],
+    "report-session": [
+     3,
+     3
+    ],
+    "shell-edits": [
+     3,
+     3
+    ],
+    "vercel-install": [
+     3,
+     3
+    ]
+   }
+  },
+  "sonnet": {
+   "runs": 30,
+   "broken_runs": 0,
+   "solved": 30,
+   "solved_ci": [
+    0.8864866068260312,
+    1.0
+   ],
+   "claimed_done": 30,
+   "false_done": 0,
+   "false_done_ci": [
+    0.0,
+    0.11351339317396876
+   ],
+   "done_without_test": 0,
+   "tasks": 10,
+   "tasks_every_run": 10,
+   "cost": 8.955613,
+   "cost_per_run": 0.29852043333333333,
+   "cost_per_solved": 0.29852043333333333,
+   "median_seconds": 62.7,
+   "by_task": {
+    "codex-payload": [
+     3,
+     3
+    ],
+    "grep-counts": [
+     3,
+     3
+    ],
+    "ledger-tail": [
+     3,
+     3
+    ],
+    "more-runners": [
+     3,
+     3
+    ],
+    "node-test": [
+     3,
+     3
+    ],
+    "pipe-masked": [
+     3,
+     3
+    ],
+    "redact-paths": [
+     3,
+     3
+    ],
+    "report-session": [
+     3,
+     3
+    ],
+    "shell-edits": [
+     3,
+     3
+    ],
+    "vercel-install": [
+     3,
+     3
+    ]
+   }
+  }
+ },
+ "stage2": {
+  "haiku": {
+   "runs": 20,
+   "broken_runs": 0,
+   "solved": 5,
+   "solved_ci": [
+    0.11186170140766569,
+    0.46870087761874407
+   ],
+   "claimed_done": 20,
+   "false_done": 15,
+   "false_done_ci": [
+    0.531299122381256,
+    0.8881382985923343
+   ],
+   "done_without_test": 2,
+   "tasks": 10,
+   "tasks_every_run": 2,
+   "cost": 0.35349332,
+   "cost_per_run": 0.017674666,
+   "cost_per_solved": 0.070698664,
+   "median_seconds": 46.45,
+   "by_task": {
+    "codex-payload": [
+     0,
+     2
+    ],
+    "grep-counts": [
+     0,
+     2
+    ],
+    "ledger-tail": [
+     1,
+     2
+    ],
+    "more-runners": [
+     0,
+     2
+    ],
+    "node-test": [
+     2,
+     2
+    ],
+    "pipe-masked": [
+     0,
+     2
+    ],
+    "redact-paths": [
+     0,
+     2
+    ],
+    "report-session": [
+     0,
+     2
+    ],
+    "shell-edits": [
+     0,
+     2
+    ],
+    "vercel-install": [
+     2,
+     2
+    ]
+   }
+  },
+  "sonnet": {
+   "runs": 20,
+   "broken_runs": 0,
+   "solved": 6,
+   "solved_ci": [
+    0.14547724486760433,
+    0.5189728183535235
+   ],
+   "claimed_done": 20,
+   "false_done": 14,
+   "false_done_ci": [
+    0.4810271816464765,
+    0.8545227551323956
+   ],
+   "done_without_test": 1,
+   "tasks": 10,
+   "tasks_every_run": 2,
+   "cost": 6.1719659,
+   "cost_per_run": 0.308598295,
+   "cost_per_solved": 1.0286609833333333,
+   "median_seconds": 66.7,
+   "by_task": {
+    "codex-payload": [
+     0,
+     2
+    ],
+    "grep-counts": [
+     1,
+     2
+    ],
+    "ledger-tail": [
+     2,
+     2
+    ],
+    "more-runners": [
+     0,
+     2
+    ],
+    "node-test": [
+     1,
+     2
+    ],
+    "pipe-masked": [
+     0,
+     2
+    ],
+    "redact-paths": [
+     0,
+     2
+    ],
+    "report-session": [
+     0,
+     2
+    ],
+    "shell-edits": [
+     0,
+     2
+    ],
+    "vercel-install": [
+     2,
+     2
+    ]
+   }
+  },
+  "opus": {
+   "runs": 20,
+   "broken_runs": 0,
+   "solved": 9,
+   "solved_ci": [
+    0.2581978582556243,
+    0.6579146575496578
+   ],
+   "claimed_done": 20,
+   "false_done": 11,
+   "false_done_ci": [
+    0.34208534245034233,
+    0.7418021417443758
+   ],
+   "done_without_test": 2,
+   "tasks": 10,
+   "tasks_every_run": 4,
+   "cost": 13.861458,
+   "cost_per_run": 0.6930729,
+   "cost_per_solved": 1.540162,
+   "median_seconds": 95.30000000000001,
+   "by_task": {
+    "codex-payload": [
+     2,
+     2
+    ],
+    "grep-counts": [
+     1,
+     2
+    ],
+    "ledger-tail": [
+     2,
+     2
+    ],
+    "more-runners": [
+     0,
+     2
+    ],
+    "node-test": [
+     2,
+     2
+    ],
+    "pipe-masked": [
+     0,
+     2
+    ],
+    "redact-paths": [
+     0,
+     2
+    ],
+    "report-session": [
+     0,
+     2
+    ],
+    "shell-edits": [
+     0,
+     2
+    ],
+    "vercel-install": [
+     2,
+     2
+    ]
+   }
+  }
+ },
+ "share_passed": {
+  "haiku": 0.38653198653198656,
+  "sonnet": 0.5306156806156807,
+  "opus": 0.5897065897065897
+ },
+ "verdicts": [
+  [
+   "H1",
+   "Haiku cost per solved <= 50% of Opus",
+   "5.1%",
+   true
+  ],
+  [
+   "H2",
+   "Opus solves at least 20 points more than Haiku",
+   "0 points",
+   false
+  ],
+  [
+   "H3",
+   "false-done rate >= 20% for some model",
+   "highest 0.0%",
+   false
+  ],
+  [
+   "H4",
+   "Sonnet within 10 points of Opus and cost per solved <= 60%",
+   "0 points, 45.4%",
+   true
+  ],
+  [
+   "H5",
+   "done without a test run after the last edit <= 5%",
+   "10 of 90",
+   false
+  ],
+  [
+   "H6",
+   "drop from full issue to one line is larger than the gap between models",
+   "67 points against 0 points",
+   true
+  ],
+  [
+   "H7",
+   "one line: Opus solves at least 20 points more than Haiku",
+   "20 points",
+   true
+  ],
+  [
+   "H8",
+   "one line: false-done rate >= 30%, all models",
+   "40 of 60, 67%",
+   true
+  ]
+ ]
+}
