@@ -2,6 +2,9 @@
 
 **Reliability experiments on LLM agents, built so they can come back "no".**
 
+Newest: [Experiment 4, which Claude model could have made fixes that already shipped](#experiment-4-which-claude-model-could-have-made-fixes-that-already-shipped).
+All results in plain words: [serbyn.io/experiments](https://serbyn.io/experiments).
+
 Each experiment writes down falsifiable hypotheses with numeric thresholds
 *before* collecting data, grades against deterministic asserts, publishes the
 raw records, and passes a set of gates that fail loudly when the method slips.
@@ -705,6 +708,7 @@ the tests turned on a name, a format or a requirement the line did not contain.
 from the commit and its tests, so they hold every detail the tests check. All models hit the
 ceiling, so stage 1 cannot rank them on harder bugs.
 
+Write-up with what to put in a ticket: [Haiku vs Sonnet vs Opus on ten real bugs](https://serbyn.io/blog/haiku-vs-sonnet-vs-opus-claude-code-bug-fixes).
 Hypotheses in [`RESEARCH.md`](experiments/fix-replay/RESEARCH.md), verdicts in
 [`RESULTS.md`](experiments/fix-replay/RESULTS.md), how to read them in
 [`REVIEW.md`](experiments/fix-replay/REVIEW.md). Run it on your own fixes:
