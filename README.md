@@ -724,8 +724,10 @@ python3 tools/replay_fix.py report results.jsonl
 
 `{files}` runs only the tests that came with the fix. If your tests need a folder that is not in
 git, link it: `--link node_modules` or `--link .venv`. To compare effort levels, write
-`--models opus@medium,opus@xhigh`. The tool needs Python 3.12, git and a logged-in `claude`. It
-works when code and tests changed in the same commit.
+`--models opus@medium,opus@xhigh`. The tool needs Python 3.9 or newer, git and a logged-in
+`claude`. `find` looks for commits with "fix" or "bug" in the title that changed code and tests
+together. The model works in Claude Code's sandbox. Grading then runs your tests on its code outside
+the sandbox, with secret-looking variables removed.
 
 ## Repository layout
 

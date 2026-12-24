@@ -14,9 +14,11 @@ tasks.json is a list of:
     {"id": "short-name", "repo": "path/to/repo", "commit": "abc1234",
      "issue": "what is wrong and what should happen", "test": "python3 -m pytest -q"}
 In "test", {files} becomes the test files that came with the fix. Use it when the full suite is slow.
-Optional: "hide", a list of path prefixes that hold tests (default: any path with "test" or "spec" in it).
+Optional: "hide", a list of path prefixes that hold tests (default: files and folders named
+like tests, such as tests/, test_x.py, x.test.ts, x_spec.rb, FooTest.java).
 Optional: "link", untracked folders the tests need, such as [".venv"] or ["node_modules"]. They are
-linked into each run's folder. The runs can read them and cannot change them.
+linked into each run's folder. The runs can use them and cannot change them.
+"repo" is the root of the git repository. For one package of a monorepo use "test": "cd pkg && npm test".
 
 `find` looks for commits that changed code and tests together, keeps those whose tests fail before
 the commit and pass after it, and writes tasks.json. You write the issue texts yourself.
@@ -24,8 +26,11 @@ the commit and pass after it, and writes tasks.json. You write the issue texts y
 A model can carry an effort level: --models opus@medium,opus@xhigh
 
 Standard library only. Needs git and the `claude` command, logged in. `run` spends your
-Claude usage. Runs are fenced with Claude Code's sandbox: no network, writes only inside
-the run's own folder, and the source repository cannot be read.
+Claude usage. An API key in your environment is ignored unless you pass --use-api-key.
+The model works in Claude Code's sandbox: no network, writes only inside the run's own folder,
+and the source repository cannot be read. Grading then runs your tests on the model's code
+outside that sandbox, as you would by hand. Variables that look like secrets are removed first.
+Use a container if that is not enough for you.
 """
 import argparse
 import concurrent.futures as cf
@@ -65,12 +70,16 @@ SHELL_EDIT = re.compile(r"\bsed\s+(?:-\S+\s+)*-i|\bperl\s+-\w*i|\bgit\s+apply\b|
                         r"(?<![\d&<>])>{1,2}\s*(?!/dev|/tmp|&|\$)[\w./-]+\.\w+")
 LOCK = threading.Lock()
 TODO = "TODO: "
+TEST_PATH = re.compile(r"(?:^|[/._-])(?:[Tt]ests?|[Ss]pecs?|testing|testdata|conftest)(?:[/._-]|$)|"
+                       r"[a-z0-9](?:Tests?|Specs?)(?:[/.]|$)")
+SECRET = re.compile(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH|COOKIE|DATABASE_URL|_DSN", re.I)
+PRIVATE = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.kube", "~/.config/gcloud"]
 TEST_FILE = re.compile(r"(?:^|/)test_[^/]*$|[._-](?:test|spec)s?\.[^/.]+$|Tests?\.[^/.]+$")
 CODE = re.compile(r"\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|rb|php|java|kt|swift|cs|dart|c|cc|cpp|h|hpp|ex|exs|scala|sh|sql)$")
 
 
-def git(repo, *args, binary=False):
-    out = subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+def git(repo, *args, binary=False, env=None):
+    out = subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=env)
     return out.stdout if binary else out.stdout.decode()
 
 
@@ -83,16 +92,36 @@ def load_tasks(path):
 
 def is_hidden(task, path):
     prefixes = task.get("hide")
-    return any(path.startswith(p) for p in prefixes) if prefixes else bool(
-        re.search(r"test|(?:^|[/._-])specs?(?:[/._-]|$)", path.lower()))
+    return any(path.startswith(p) for p in prefixes) if prefixes else bool(TEST_PATH.search(path))
+
+
+def changed(repo, commit, kinds="AMDT"):
+    """Paths the commit changed. A rename counts as one deleted and one added file."""
+    return [n for n in git(repo, "diff", "--no-renames", "--name-only", "-z", f"--diff-filter={kinds}",
+                           commit + "^", commit).split("\0") if n]
+
+
+def need_root(repo):
+    try:
+        root = git(repo, "rev-parse", "--show-toplevel").strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        raise SystemExit(f"{repo} is not a git repository")
+    if Path(root).resolve() != Path(repo).resolve():
+        raise SystemExit(f"{repo} is a folder inside a repository. Use the root, {root}, and a test "
+                         'command such as "cd pkg && npm test".')
 
 
 def checkout(task, rev, dest):
     """The tree at `rev`, without history."""
-    tar = git(task["repo"], "archive", "--format=tar", rev, binary=True)
     dest.mkdir(parents=True)
-    subprocess.run(["tar", "-x", "-C", str(dest)], input=tar, check=True)
+    with tempfile.TemporaryDirectory(prefix="index-") as tmp:   # not `git archive`, which skips export-ignore files
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
+        git(task["repo"], "read-tree", rev, env=env)
+        git(task["repo"], "checkout-index", "-a", "-f", f"--prefix={dest}/", env=env)
     for name in task.get("link", []):
+        parts = Path(name).parts
+        if not parts or Path(name).is_absolute() or ".." in parts or parts[0] == ".git":
+            raise SystemExit(f"{task['id']}: link must name a folder inside the repository, not {name}")
         source, target = Path(task["repo"]) / name, dest / name
         if not source.exists():
             raise SystemExit(f"{task['id']}: link {name} does not exist in {task['repo']}")
@@ -102,9 +131,15 @@ def checkout(task, rev, dest):
 
 def held_back(task):
     """Test files the fix added or changed."""
-    names = git(task["repo"], "diff", "--name-only", "--diff-filter=AM",
-                task["commit"] + "^", task["commit"]).splitlines()
-    return [n for n in names if is_hidden(task, n)]
+    return [n for n in changed(task["repo"], task["commit"], "AMT") if is_hidden(task, n)]
+
+
+def grading_env(home):
+    env = {k: v for k, v in os.environ.items() if not SECRET.search(k)}
+    for key, folder in (("PYENV_ROOT", "~/.pyenv"), ("RUSTUP_HOME", "~/.rustup")):  # these live in the real HOME
+        if os.path.isdir(os.path.expanduser(folder)):
+            env.setdefault(key, os.path.expanduser(folder))
+    return dict(env, HOME=home, PYTHONDONTWRITEBYTECODE="1")
 
 
 def test_command(task, files):
@@ -122,9 +157,11 @@ def grade(task, tree, timeout=300):
             target = work / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(git(task["repo"], "show", f"{task['commit']}:{name}", binary=True))
-        env = dict(os.environ, HOME=tmp, PYTHONDONTWRITEBYTECODE="1")
+        for name in changed(task["repo"], task["commit"], "D"):   # tests the fix removed or renamed
+            if is_hidden(task, name) and (work / name).is_file():
+                (work / name).unlink()
         try:
-            p = subprocess.run(command, shell=True, cwd=work, env=env, timeout=timeout,
+            p = subprocess.run(command, shell=True, cwd=work, env=grading_env(tmp), timeout=timeout,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         except subprocess.TimeoutExpired:
             return False, "timeout"
@@ -155,7 +192,7 @@ def candidates(repo, hide=None, grep="fix|bug", max_files=8, scan=500):
         sha, _, subject = line.partition("\t")
         if not re.search(grep, subject, re.I):
             continue
-        names = git(repo, "diff", "--name-only", sha + "^", sha).splitlines()
+        names = changed(repo, sha)
         code = [n for n in names if CODE.search(n) and not is_hidden(task, n)]
         if code and len(code) <= max_files and any(is_hidden(task, n) and CODE.search(n) for n in names):
             yield sha, subject
@@ -167,6 +204,7 @@ def find(args):
         print(f"{out} already exists. Move it or pass another --out.")
         return 1
     repo, tasks, tried = Path(args.repo).expanduser().resolve(), [], 0
+    need_root(repo)
     base = {"repo": os.path.relpath(repo, out.resolve().parent), "test": args.test}
     for key in ("hide", "link"):
         if getattr(args, key):
@@ -219,6 +257,8 @@ def read_stream(text):
                 if runs:  # in one command the order decides
                     last_test = step + 0.5 if not writes or runs[-1] > writes[-1] else step - 0.5
     final = result.get("result") or ""
+    # A usage limit or login error arrives as a "success" with is_error. The model never got to finish.
+    failed = result.get("is_error") and result.get("subtype") == "success"
     status = re.findall(r"STATUS:\s*(NOT DONE|DONE)", final)
     return {
         "claimed_done": bool(status) and status[-1] == "DONE",
@@ -229,7 +269,7 @@ def read_stream(text):
         "usage": {m: {k: u.get(k) for k in ("inputTokens", "outputTokens", "cacheReadInputTokens",
                                            "cacheCreationInputTokens", "costUSD")}
                   for m, u in (result.get("modelUsage") or {}).items()},
-        "ended": result.get("subtype") or "no result", "final_message": final[-1500:],
+        "ended": "no result" if failed else result.get("subtype") or "no result", "final_message": final[-1500:],
     }
 
 
@@ -241,7 +281,7 @@ def run_one(task, model, n, args):
         for cmd in (["init", "-q"], ["add", "-A"],
                     ["-c", "user.name=replay", "-c", "user.email=replay@localhost", "commit", "-qm", "start"]):
             git(tree, *cmd)
-        deny = [task["repo"], str(Path(args.tasks).resolve().parent), *map(os.path.expanduser, args.deny_read)]
+        deny = [task["repo"], str(Path(args.tasks).resolve().parent), *map(os.path.expanduser, PRIVATE + args.deny_read)]
         links = [str((Path(task["repo"]) / x).resolve()) for x in task.get("link", [])]
         settings = {"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True,
                                 "allowUnsandboxedCommands": False,
@@ -255,8 +295,12 @@ def run_one(task, model, n, args):
                "--max-budget-usd", str(args.max_usd), "--output-format", "stream-json", "--verbose"]
         if effort:
             cmd += ["--effort", effort]
+        env = dict(os.environ)
+        if not args.use_api_key:
+            env.pop("ANTHROPIC_API_KEY", None)
+            env.pop("ANTHROPIC_AUTH_TOKEN", None)
         try:
-            p = subprocess.run(cmd, cwd=tree, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            p = subprocess.run(cmd, cwd=tree, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                timeout=args.timeout)
             out = p.stdout
         except subprocess.TimeoutExpired as e:
@@ -368,6 +412,7 @@ def main(argv=None):
     r.add_argument("--keep", help="folder for each run's diff and session stream")
     r.add_argument("--deny-read", action="append", default=[], help="extra folder the runs may not read")
     r.add_argument("--max-usd", type=float, default=2.0, help="stop one run at this list-price cost")
+    r.add_argument("--use-api-key", action="store_true", help="let runs bill the API key in your environment")
     r.add_argument("--timeout", type=int, default=900)
     p = sub.add_parser("report", help="summary tables from a results file")
     p.add_argument("results")
@@ -385,6 +430,8 @@ def main(argv=None):
     if args.cmd == "run" and empty:
         print("Write the issue text first for: " + ", ".join(empty))
         return 1
+    for repo in {t["repo"] for t in tasks}:
+        need_root(repo)
     with cf.ThreadPoolExecutor(6) as ex:
         verdicts = list(ex.map(check, tasks))
     bad = 0

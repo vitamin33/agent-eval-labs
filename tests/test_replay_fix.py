@@ -155,6 +155,8 @@ def test_link_gives_the_tests_an_untracked_folder(repo, tmp_path):
 
 @pytest.mark.parametrize("path,hidden", [
     ("tests/test_a.py", True), ("src/a.test.ts", True), ("src/a.spec.ts", True), ("spec/a_spec.rb", True),
+    ("conftest.py", True), ("src/FooTest.java", True), ("AppTests/A.swift", True), ("pkg/a_test.go", True),
+    ("src/__tests__/a.js", True), ("src/latest.py", False), ("src/contest.py", False), ("src/inspector.py", False),
     ("src/inspect.py", False), ("src/special.ts", False)])
 def test_which_paths_are_tests(path, hidden):
     assert rf.is_hidden({}, path) is hidden
@@ -188,3 +190,102 @@ def test_files_placeholder_runs_only_the_shipped_tests(repo, tmp_path):
     (tree / "test_other.py").write_text("raise SystemExit(1)\n")     # another broken test file does not matter
     assert rf.grade(task, tree)[0] is True
     assert rf.test_command(task, ["a b.py"]).endswith("'a b.py'")
+
+
+def commit(r, files, msg="fix", remove=()):
+    for name, text in files.items():
+        (r / name).parent.mkdir(parents=True, exist_ok=True)
+        (r / name).write_text(text)
+    for name in remove:
+        (r / name).unlink()
+    sh(r, "add", "-A")
+    sh(r, "commit", "-qm", msg)
+
+
+UNIT = "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        import calc\n        self.assertEqual({}, {})\n"
+
+
+def test_a_source_file_with_test_inside_its_name_is_not_handed_over(repo, tmp_path):
+    r = Path(repo["repo"])
+    commit(r, {"latest.py": "V = 1\n"}, "start 2")
+    commit(r, {"latest.py": "V = 2\n", "test_latest.py": UNIT.replace("calc", "latest").format("latest.V", 2)})
+    task = dict(repo, commit="HEAD")
+    assert rf.check(task)[0]
+    tree = tmp_path / "tree"
+    rf.checkout(task, "HEAD^", tree)
+    assert rf.grade(task, tree)[0] is False
+
+
+def test_renamed_and_non_ascii_tests_are_found(repo, tmp_path):
+    r = Path(repo["repo"])
+    old = (r / "test_calc.py").read_text()
+    commit(r, {"calc.py": "def add(a, b):\n    return a + b + 1 - 1 if a else b\ndef two():\n    return 2\n",
+               "test_é.py": old + "    def test_new(self):\n        import calc\n        self.assertEqual(calc.two(), 2)\n"},
+           remove=["test_calc.py"])
+    task = dict(repo, commit="HEAD")
+    assert rf.held_back(task) == ["test_é.py"]
+    ok, why = rf.check(task)
+    assert ok, why
+
+
+def test_a_test_the_fix_removed_does_not_fail_a_right_answer(repo, tmp_path):
+    r = Path(repo["repo"])
+    commit(r, {"calc.py": "def add(a, b):\n    return -(a + b)\n", "test_neg.py": UNIT.format("calc.add(1, 1)", -2)},
+           remove=["test_calc.py"])
+    task, tree = dict(repo, commit="HEAD"), tmp_path / "tree"
+    rf.checkout(task, "HEAD^", tree)
+    (tree / "calc.py").write_text("def add(a, b):\n    return -a - b\n")
+    assert rf.grade(task, tree)[0] is True
+
+
+def test_export_ignore_files_are_in_the_tree(repo, tmp_path):
+    r = Path(repo["repo"])
+    commit(r, {".gitattributes": "helpers/ export-ignore\n", "helpers/h.py": "X = 1\n"})
+    rf.checkout(dict(repo), "HEAD", tmp_path / "tree")
+    assert (tmp_path / "tree/helpers/h.py").exists()
+    assert not (tmp_path / "tree/.git").exists()
+    assert subprocess.run(["git", "-C", str(r), "status", "--porcelain"], capture_output=True).stdout == b""
+
+
+def test_a_subfolder_of_a_repository_is_refused(repo, tmp_path):
+    r = Path(repo["repo"])
+    commit(r, {"pkg/a.py": "\n"})
+    with pytest.raises(SystemExit, match="Use the root"):
+        rf.main(["find", str(r / "pkg"), "--test", TEST, "--out", str(tmp_path / "t.json")])
+
+
+@pytest.mark.parametrize("name", [".", "", "..", "../x", "/tmp", ".git"])
+def test_link_cannot_open_the_whole_repository(repo, tmp_path, name):
+    with pytest.raises(SystemExit, match="link must name"):
+        rf.checkout(dict(repo, link=[name]), "HEAD", tmp_path / "tree")
+
+
+def test_grading_does_not_see_secrets(repo, tmp_path, monkeypatch):
+    monkeypatch.setenv("MY_API_KEY", "canary")
+    task = dict(repo, test=f"{sys.executable} -c \"import os,sys; sys.exit('MY_API_KEY' in os.environ)\"")
+    rf.checkout(task, "HEAD", tmp_path / "tree")
+    assert rf.grade(task, tmp_path / "tree")[0] is True
+
+
+def test_a_usage_limit_is_a_broken_run_and_a_budget_stop_is_not():
+    def result(**k):
+        return rf.read_stream(json.dumps({"type": "result", "total_cost_usd": 0.0, "duration_ms": 1, **k}))["ended"]
+    assert result(subtype="success", is_error=True, result="usage limit reached") == "no result"
+    assert result(subtype="error_max_budget_usd", is_error=True) == "error_max_budget_usd"
+    assert result(subtype="success", is_error=False, result="STATUS: DONE") == "success"
+
+
+@pytest.mark.parametrize("flag,kept", [([], False), (["--use-api-key"], True)])
+def test_runs_use_the_api_key_only_when_asked(repo, tmp_path, monkeypatch, flag, kept):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "canary")
+    seen, real = {}, subprocess.run
+
+    def fake(cmd, *a, **k):
+        if cmd[0] == "claude":
+            seen.update(k["env"])
+            return subprocess.CompletedProcess(cmd, 0, stream(EDIT), "")
+        return real(cmd, *a, **k)
+    monkeypatch.setattr(rf.subprocess, "run", fake)
+    (tmp_path / "t.json").write_text(json.dumps([repo]))
+    assert rf.main(["run", str(tmp_path / "t.json"), "--models", "haiku", "--runs", "1", "--out", str(tmp_path / "r.jsonl"), *flag]) == 0
+    assert ("ANTHROPIC_API_KEY" in seen) is kept
