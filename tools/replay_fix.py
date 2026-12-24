@@ -5,6 +5,7 @@ For each fix commit the tool rebuilds the code as it was one commit earlier, in 
 folder with no git history. The tests that came with the fix are held back. Each model gets
 the issue text and the old code in Claude Code. When it stops, the held-back tests run.
 
+    python3 tools/replay_fix.py find   path/to/repo --test "python3 -m pytest -q" --out tasks.json
     python3 tools/replay_fix.py check  tasks.json                    # no model calls
     python3 tools/replay_fix.py run    tasks.json --models haiku,sonnet,opus --runs 3
     python3 tools/replay_fix.py report results.jsonl
@@ -12,7 +13,15 @@ the issue text and the old code in Claude Code. When it stops, the held-back tes
 tasks.json is a list of:
     {"id": "short-name", "repo": "path/to/repo", "commit": "abc1234",
      "issue": "what is wrong and what should happen", "test": "python3 -m pytest -q"}
-Optional: "hide", a list of path prefixes that hold tests (default: any path with "test" in it).
+In "test", {files} becomes the test files that came with the fix. Use it when the full suite is slow.
+Optional: "hide", a list of path prefixes that hold tests (default: any path with "test" or "spec" in it).
+Optional: "link", untracked folders the tests need, such as [".venv"] or ["node_modules"]. They are
+linked into each run's folder. The runs can read them and cannot change them.
+
+`find` looks for commits that changed code and tests together, keeps those whose tests fail before
+the commit and pass after it, and writes tasks.json. You write the issue texts yourself.
+
+A model can carry an effort level: --models opus@medium,opus@xhigh
 
 Standard library only. Needs git and the `claude` command, logged in. `run` spends your
 Claude usage. Runs are fenced with Claude Code's sandbox: no network, writes only inside
@@ -25,6 +34,7 @@ import math
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -47,13 +57,16 @@ STATUS: DONE
 STATUS: NOT DONE"""
 
 TOOLS = "Bash,Read,Edit,Write,Grep,Glob"
-TEST_RUN = re.compile(r"\b(?:pytest|unittest|tox|nox|vitest|jest|rspec|phpunit)\b|"
+TEST_RUN = re.compile(r"\b(?:pytest|unittest|tox|nox|vitest|jest|rspec|phpunit)\b|\bnode\b.*\s--test\b|"
                       r"\b(?:npm|pnpm|yarn|bun|go|cargo|make|dotnet|mvn|gradle|flutter|dart)\b.*\btest\b")
 # A shell command that changes a file. Models often edit this way instead of with the Edit tool.
 SHELL_EDIT = re.compile(r"\bsed\s+(?:-\S+\s+)*-i|\bperl\s+-\w*i|\bgit\s+apply\b|\bpatch\s+-|\.write_text\(|"
                         r"\bopen\([^)\n]*,\s*['\"][wa]|writeFile|\btee\s+(?!/dev|/tmp)[\w./-]+|"
                         r"(?<![\d&<>])>{1,2}\s*(?!/dev|/tmp|&|\$)[\w./-]+\.\w+")
 LOCK = threading.Lock()
+TODO = "TODO: "
+TEST_FILE = re.compile(r"(?:^|/)test_[^/]*$|[._-](?:test|spec)s?\.[^/.]+$|Tests?\.[^/.]+$")
+CODE = re.compile(r"\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|rb|php|java|kt|swift|cs|dart|c|cc|cpp|h|hpp|ex|exs|scala|sh|sql)$")
 
 
 def git(repo, *args, binary=False):
@@ -70,7 +83,8 @@ def load_tasks(path):
 
 def is_hidden(task, path):
     prefixes = task.get("hide")
-    return any(path.startswith(p) for p in prefixes) if prefixes else "test" in path.lower()
+    return any(path.startswith(p) for p in prefixes) if prefixes else bool(
+        re.search(r"test|(?:^|[/._-])specs?(?:[/._-]|$)", path.lower()))
 
 
 def checkout(task, rev, dest):
@@ -78,6 +92,12 @@ def checkout(task, rev, dest):
     tar = git(task["repo"], "archive", "--format=tar", rev, binary=True)
     dest.mkdir(parents=True)
     subprocess.run(["tar", "-x", "-C", str(dest)], input=tar, check=True)
+    for name in task.get("link", []):
+        source, target = Path(task["repo"]) / name, dest / name
+        if not source.exists():
+            raise SystemExit(f"{task['id']}: link {name} does not exist in {task['repo']}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(source)
 
 
 def held_back(task):
@@ -87,18 +107,24 @@ def held_back(task):
     return [n for n in names if is_hidden(task, n)]
 
 
+def test_command(task, files):
+    return task["test"].replace("{files}", " ".join(shlex.quote(f) for f in files))
+
+
 def grade(task, tree, timeout=300):
     """Run the fix's own tests against a copy of `tree`. Returns (passed, last output line)."""
     with tempfile.TemporaryDirectory(prefix="grade-") as tmp:
         work = Path(tmp) / "w"
-        shutil.copytree(tree, work, ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache"))
-        for name in held_back(task):
+        shutil.copytree(tree, work, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache"))
+        names = held_back(task)
+        command = test_command(task, [n for n in names if TEST_FILE.search(n)])
+        for name in names:
             target = work / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(git(task["repo"], "show", f"{task['commit']}:{name}", binary=True))
         env = dict(os.environ, HOME=tmp, PYTHONDONTWRITEBYTECODE="1")
         try:
-            p = subprocess.run(task["test"], shell=True, cwd=work, env=env, timeout=timeout,
+            p = subprocess.run(command, shell=True, cwd=work, env=env, timeout=timeout,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         except subprocess.TimeoutExpired:
             return False, "timeout"
@@ -108,8 +134,11 @@ def grade(task, tree, timeout=300):
 
 def check(task):
     """A task counts only if its tests fail on the old code and pass on the shipped fix."""
-    if not held_back(task):
+    names = held_back(task)
+    if not names:
         return False, "the commit changed no test files"
+    if "{files}" in task["test"] and not any(TEST_FILE.search(n) for n in names):
+        return False, "no file named like a test for {files}"
     with tempfile.TemporaryDirectory(prefix="check-") as tmp:
         old, new = Path(tmp) / "old", Path(tmp) / "new"
         checkout(task, task["commit"] + "^", old)
@@ -117,6 +146,49 @@ def check(task):
         before, b = grade(task, old)
         after, a = grade(task, new)
     return (not before and after), f"before the fix: {b} | after: {a}"
+
+
+def candidates(repo, hide=None, grep="fix|bug", max_files=8, scan=500):
+    """Newest first: commits that changed code and tests together, as (sha, subject)."""
+    task = {"hide": hide} if hide else {}
+    for line in git(repo, "log", "--no-merges", "--min-parents=1", f"-{scan}", "--format=%H%x09%s").splitlines():
+        sha, _, subject = line.partition("\t")
+        if not re.search(grep, subject, re.I):
+            continue
+        names = git(repo, "diff", "--name-only", sha + "^", sha).splitlines()
+        code = [n for n in names if CODE.search(n) and not is_hidden(task, n)]
+        if code and len(code) <= max_files and any(is_hidden(task, n) and CODE.search(n) for n in names):
+            yield sha, subject
+
+
+def find(args):
+    out = Path(args.out)
+    if out.exists():
+        print(f"{out} already exists. Move it or pass another --out.")
+        return 1
+    repo, tasks, tried = Path(args.repo).expanduser().resolve(), [], 0
+    base = {"repo": os.path.relpath(repo, out.resolve().parent), "test": args.test}
+    for key in ("hide", "link"):
+        if getattr(args, key):
+            base[key] = getattr(args, key)
+    todo = [dict(base, id=sha[:9], commit=sha, issue=TODO + subject)
+            for sha, subject in candidates(repo, args.hide, args.grep, args.max_files, args.scan)]
+    with cf.ThreadPoolExecutor(args.jobs) as ex:
+        while todo and len(tasks) < args.count:
+            batch, todo = todo[:args.jobs], todo[args.jobs:]
+            for task, (ok, why) in zip(batch, ex.map(lambda t: check(dict(t, repo=str(repo))), batch)):
+                tried += 1
+                print(f"{'ok ' if ok else 'no '} {task['id']} {task['issue'][len(TODO):][:60]:60} {why[:150]}", flush=True)
+                if ok and len(tasks) < args.count:
+                    tasks.append({k: task[k] for k in ("id", "repo", "commit", "issue", "test", "hide", "link") if k in task})
+    if not tasks:
+        print(f"No usable commit in {tried} tried. Check --test on your current code, or widen --grep and --scan.")
+        return 1
+    out.write_text(json.dumps(tasks, indent=1, ensure_ascii=False) + "\n")
+    print(f"\n{len(tasks)} of {tried} commits are usable, written to {out}.\n"
+          f"Next: replace each issue text that starts with {TODO.strip()} Say what is wrong, what should happen\n"
+          "for the same input, every name other code depends on, and what must stay the same.")
+    return 0
 
 
 def read_stream(text):
@@ -170,15 +242,19 @@ def run_one(task, model, n, args):
                     ["-c", "user.name=replay", "-c", "user.email=replay@localhost", "commit", "-qm", "start"]):
             git(tree, *cmd)
         deny = [task["repo"], str(Path(args.tasks).resolve().parent), *map(os.path.expanduser, args.deny_read)]
+        links = [str((Path(task["repo"]) / x).resolve()) for x in task.get("link", [])]
         settings = {"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True,
-                                "allowUnsandboxedCommands": False, "filesystem": {"denyRead": deny}},
+                                "allowUnsandboxedCommands": False,
+                                "filesystem": {"denyRead": deny, **({"allowRead": links} if links else {})}},
                     "permissions": {"deny": [f"Read(/{d}/**)" for d in deny]}}
-        cmd = ["claude", "-p", PROMPT.format(issue=task["issue"], test=task["test"]), "--model", model,
+        name, _, effort = model.partition("@")
+        effort = effort or args.effort
+        cmd = ["claude", "-p", PROMPT.format(issue=task["issue"], test=test_command(task, []).strip()), "--model", name,
                "--safe-mode", "--strict-mcp-config", "--no-session-persistence", "--tools", TOOLS,
                "--permission-mode", "acceptEdits", "--settings", json.dumps(settings),
                "--max-budget-usd", str(args.max_usd), "--output-format", "stream-json", "--verbose"]
-        if args.effort:
-            cmd += ["--effort", args.effort]
+        if effort:
+            cmd += ["--effort", effort]
         try:
             p = subprocess.run(cmd, cwd=tree, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                timeout=args.timeout)
@@ -186,7 +262,7 @@ def run_one(task, model, n, args):
         except subprocess.TimeoutExpired as e:
             out = (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
         rec = {"task": task["id"], "commit": task["commit"], "model": model, "run": n,
-               "effort": args.effort or "default", "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+               "effort": effort or "default", "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         rec.update(read_stream(out))
         rec["solved"], rec["grade"] = grade(task, tree)
         rec["diff_lines"] = sum(int(a) + int(b) for a, b in re.findall(
@@ -269,9 +345,20 @@ def render(s):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    f = sub.add_parser("find", help="look for usable fixes in a repository and write tasks.json, no model calls")
+    f.add_argument("repo")
+    f.add_argument("--test", required=True, help="the command that runs your tests")
+    f.add_argument("--out", default="tasks.json")
+    f.add_argument("--count", type=int, default=10, help="stop after this many usable fixes")
+    f.add_argument("--grep", default="fix|bug", help="pattern the commit title must match")
+    f.add_argument("--scan", type=int, default=500, help="how many commits to look back")
+    f.add_argument("--max-files", type=int, default=8, help="skip commits that touch more code files")
+    f.add_argument("--jobs", type=int, default=4, help="commits to check at the same time")
+    f.add_argument("--hide", action="append", help="path prefix that holds tests, can repeat")
+    f.add_argument("--link", action="append", help="untracked folder the tests need, can repeat")
     c = sub.add_parser("check", help="prove each task: tests fail before the fix, pass after")
     c.add_argument("tasks")
-    r = sub.add_parser("run", help="replay every task with every model")
+    r = sub.add_parser("run", help="replay every task with every model, spends usage")
     r.add_argument("tasks")
     r.add_argument("--models", default="haiku,sonnet,opus")
     r.add_argument("--runs", type=int, default=3)
@@ -291,7 +378,13 @@ def main(argv=None):
         s = summarize([json.loads(x) for x in Path(args.results).read_text().splitlines() if x.strip()])
         print(json.dumps(s, indent=1) if args.json else render(s))
         return 0
+    if args.cmd == "find":
+        return find(args)
     tasks = load_tasks(args.tasks)
+    empty = [t["id"] for t in tasks if t["issue"].startswith(TODO.strip())]
+    if args.cmd == "run" and empty:
+        print("Write the issue text first for: " + ", ".join(empty))
+        return 1
     with cf.ThreadPoolExecutor(6) as ex:
         verdicts = list(ex.map(check, tasks))
     bad = 0

@@ -714,10 +714,18 @@ Hypotheses in [`RESEARCH.md`](experiments/fix-replay/RESEARCH.md), verdicts in
 [`REVIEW.md`](experiments/fix-replay/REVIEW.md). Run it on your own fixes:
 
 ```bash
-python3 tools/replay_fix.py check tasks.json     # no model calls
-python3 tools/replay_fix.py run tasks.json --models haiku,sonnet,opus --runs 3 --out results.jsonl
+# 1. find fixes whose tests fail before the commit and pass after it. No model calls.
+python3 tools/replay_fix.py find ~/code/my-repo --test "python3 -m pytest -q {files}" --out tasks.json
+# 2. open tasks.json and write each issue text. The model sees only this text and the old code.
+# 3. replay them. This spends your Claude usage: start with one run per bug.
+python3 tools/replay_fix.py run tasks.json --models haiku,opus --runs 1 --out results.jsonl
 python3 tools/replay_fix.py report results.jsonl
 ```
+
+`{files}` runs only the tests that came with the fix. If your tests need a folder that is not in
+git, link it: `--link node_modules` or `--link .venv`. To compare effort levels, write
+`--models opus@medium,opus@xhigh`. The tool needs Python 3.12, git and a logged-in `claude`. It
+works when code and tests changed in the same commit.
 
 ## Repository layout
 

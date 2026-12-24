@@ -82,6 +82,7 @@ RUN = ("Bash", {"command": "python3 -m pytest -q"})
 
 @pytest.mark.parametrize("calls,tested", [
     ([EDIT, RUN], True),
+    ([EDIT, ("Bash", {"command": "node --test src/a.test.js"})], True),
     ([RUN, EDIT], False),
     ([RUN], False),                                                              # nothing was edited
     ([("Bash", {"command": "sed -i '' s/a/b/ a.py && pytest -q"})], True),
@@ -114,3 +115,76 @@ def test_broken_runs_are_reported_apart():
     s = rf.summarize([rec("m", True), rec("m", False, ended="no result", cost=None)])
     assert s["m"]["runs"] == 1 and s["m"]["broken_runs"] == 1
     assert "1 runs ended with no result" in rf.render(s)
+
+
+def test_find_writes_only_usable_fixes(repo, tmp_path, capsys):
+    r = Path(repo["repo"])
+    (r / "calc.py").write_text("def add(a, b):\n    return b + a\n")          # code only
+    sh(r, "commit", "-qam", "fix style")
+    (r / "calc.py").write_text("def add(a, b):\n    return a + b\n")          # its test passed before too
+    (r / "test_calc.py").write_text((r / "test_calc.py").read_text() + "\n# note\n")
+    sh(r, "commit", "-qam", "fix comment")
+    out = tmp_path / "tasks.json"
+    assert rf.main(["find", str(r), "--test", TEST, "--out", str(out)]) == 0
+    tasks = json.loads(out.read_text())
+    assert [t["commit"] for t in tasks] == [repo["commit"]]
+    assert Path(rf.load_tasks(out)[0]["repo"]) == r.resolve()
+    assert rf.main(["check", str(out)]) == 0
+    assert rf.main(["find", str(r), "--test", TEST, "--out", str(out)]) == 1   # never overwrites
+    assert rf.main(["run", str(out), "--out", str(tmp_path / "res.jsonl")]) == 1
+    assert "Write the issue text first" in capsys.readouterr().out
+
+
+def test_link_gives_the_tests_an_untracked_folder(repo, tmp_path):
+    r = Path(repo["repo"])
+    (r / "deps").mkdir()
+    (r / "deps" / "helper.py").write_text("X = 2\n")
+    (r / "test_calc.py").write_text("import sys\nsys.path.insert(0, 'deps')\nimport helper\n" + (r / "test_calc.py").read_text())
+    (r / "calc.py").write_text("def add(a, b):\n    return a + b + 0\n")
+    sh(r, "add", "calc.py", "test_calc.py")
+    sh(r, "commit", "-qm", "needs deps")
+    tree = tmp_path / "tree"
+    task = dict(repo, commit="HEAD")
+    rf.checkout(task, "HEAD", tree)
+    assert rf.grade(task, tree)[0] is False
+    linked = tmp_path / "linked"
+    rf.checkout(dict(task, link=["deps"]), "HEAD", linked)
+    assert (linked / "deps").is_symlink()
+    assert rf.grade(task, linked)[0] is True
+
+
+@pytest.mark.parametrize("path,hidden", [
+    ("tests/test_a.py", True), ("src/a.test.ts", True), ("src/a.spec.ts", True), ("spec/a_spec.rb", True),
+    ("src/inspect.py", False), ("src/special.ts", False)])
+def test_which_paths_are_tests(path, hidden):
+    assert rf.is_hidden({}, path) is hidden
+
+
+def test_effort_in_the_model_name(repo, tmp_path, monkeypatch):
+    seen = {}
+    real = subprocess.run
+
+    def fake(cmd, *a, **k):
+        if cmd[0] == "claude":
+            seen["cmd"] = cmd
+            return subprocess.CompletedProcess(cmd, 0, stream(EDIT), "")
+        return real(cmd, *a, **k)
+    monkeypatch.setattr(rf.subprocess, "run", fake)
+    tasks, out = tmp_path / "tasks.json", tmp_path / "res.jsonl"
+    tasks.write_text(json.dumps([repo]))
+    assert rf.main(["run", str(tasks), "--models", "opus@medium", "--runs", "1", "--out", str(out)]) == 0
+    cmd = seen["cmd"]
+    assert cmd[cmd.index("--model") + 1] == "opus" and cmd[cmd.index("--effort") + 1] == "medium"
+    record = json.loads(out.read_text())
+    assert (record["model"], record["effort"]) == ("opus@medium", "medium")
+
+
+def test_files_placeholder_runs_only_the_shipped_tests(repo, tmp_path):
+    task = dict(repo, test=f"{sys.executable} -m unittest -q {{files}}")
+    ok, why = rf.check(task)
+    assert ok, why
+    tree = tmp_path / "tree"
+    rf.checkout(task, task["commit"], tree)
+    (tree / "test_other.py").write_text("raise SystemExit(1)\n")     # another broken test file does not matter
+    assert rf.grade(task, tree)[0] is True
+    assert rf.test_command(task, ["a b.py"]).endswith("'a b.py'")
