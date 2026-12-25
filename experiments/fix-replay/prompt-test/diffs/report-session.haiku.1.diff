@@ -1,0 +1,217 @@
+diff --git a/.claude-plugin/plugin.json b/.claude-plugin/plugin.json
+index eca367c..aa34820 100644
+--- a/.claude-plugin/plugin.json
++++ b/.claude-plugin/plugin.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "proof-of-green",
+-  "version": "0.1.2",
++  "version": "0.1.3",
+   "description": "Flags when Claude says tests pass, done or fixed but never ran the tests after its last edit. Local, no blocking.",
+   "author": {"name": "Vitalii Serbyn"},
+   "homepage": "https://github.com/vitamin33/proof-of-green",
+diff --git a/README.md b/README.md
+index 50df50e..a5e6975 100644
+--- a/README.md
++++ b/README.md
+@@ -63,10 +63,12 @@ Restart Claude Code after changing it. Hooks read the value when the session sta
+ ## Reading /proof-of-green:report
+ 
+ ```
+-/proof-of-green:report          the latest session
+-/proof-of-green:report --all    every session recorded
++/proof-of-green:report          the current session (the newest one with its start recorded)
++/proof-of-green:report --all    every session recorded, in every data folder
+ ```
+ 
++Sessions whose start was never recorded are counted on the `unrecorded sessions` line, with their IDs.
++
+ Example output:
+ 
+ ```
+diff --git a/proof_of_green/report.py b/proof_of_green/report.py
+index 7833bcd..34213ab 100644
+--- a/proof_of_green/report.py
++++ b/proof_of_green/report.py
+@@ -6,19 +6,36 @@ from collections import Counter
+ from . import bashparse, ledger, tiers
+ 
+ 
+-def find_data_dir(explicit=None):
++def data_dirs(explicit=None):
++    """Every data folder to read. An explicit --data folder is the only one.
++
++    Otherwise: the folder in CLAUDE_PLUGIN_DATA (if set), plus every proof-of-green* folder under
++    ~/.claude/plugins/data. Desktop-app and terminal sessions write to different folders, and the
++    command's Bash call may not inherit CLAUDE_PLUGIN_DATA, so all of them are read.
++    """
+     if explicit and not explicit.startswith("${"):
+-        return explicit
+-    if ledger.data_dir():
+-        return ledger.data_dir()
+-    # The command's Bash call may not inherit CLAUDE_PLUGIN_DATA; look where Claude Code keeps it.
+-    candidates = glob.glob(os.path.expanduser("~/.claude/plugins/data/proof-of-green*"))
+-    return max(candidates, key=_newest, default=None)
++        return [explicit]
++    found, seen = [], set()
++    candidates = [ledger.data_dir()] if ledger.data_dir() else []
++    candidates += sorted(glob.glob(os.path.expanduser("~/.claude/plugins/data/proof-of-green*")))
++    for path in candidates:
++        if not path or path.startswith("${"):
++            continue
++        key = os.path.realpath(path)
++        if key not in seen:
++            seen.add(key)
++            found.append(path)
++    return found
+ 
+ 
+-def _newest(path):
+-    files = glob.glob(os.path.join(path, "sessions", "*.jsonl"))
+-    return max([os.path.getmtime(f) for f in files] + [0])
++def find_data_dir(explicit=None):
++    dirs = data_dirs(explicit)
++    return dirs[0] if dirs else None
++
++
++def is_recorded(records):
++    """A session is recorded when its SessionStart was logged. Otherwise the hooks ran without it."""
++    return any(r.get("kind") == "session" for r in records)
+ 
+ 
+ def project_of(records):
+@@ -41,10 +58,12 @@ def summarize(sessions):
+     """sessions: list of (session_name, records). Returns dict of numbers."""
+     s = {"sessions": len(sessions), "turns": 0, "edit_turns": 0, "edit_turns_no_claim": 0,
+          "claims": Counter(), "tiers": Counter(), "warnings": 0, "flags": Counter(), "examples": [],
+-         "unparsed": Counter(), "projects": Counter()}
++         "unparsed": Counter(), "projects": Counter(), "unrecorded": []}
+     for name, records in sessions:
+         project = project_of(records)
+         s["projects"][project] += 1
++        if not is_recorded(records):
++            s["unrecorded"].append(name)
+         s["turns"] += ledger.current_turn(records)
+         edit_turns = {r.get("turn") for r in tiers.code_edits(records)}
+         claim_turns = set()
+@@ -85,6 +104,8 @@ def render(s, label):
+         "edit turns with no claim   %.0f%%" % pct,
+         "suspicious test flags      %d (%s)" % (sum(s["flags"].values()), flags),
+         "unparsed test runs         %d (%s)" % (sum(s["unparsed"].values()), unparsed),
++        "unrecorded sessions        %d (%s)" % (len(s["unrecorded"]), ", ".join(
++            n[:8] for n in s["unrecorded"][-3:]) or "none"),
+         "",
+         "stale / unsupported claims (latest 3):",
+     ]
+@@ -102,20 +123,30 @@ def main(argv):
+     data = None
+     if "--data" in argv and argv.index("--data") + 1 < len(argv):
+         data = argv[argv.index("--data") + 1]
+-    base = find_data_dir(data)
+-    files = sorted(glob.glob(os.path.join(base, "sessions", "*.jsonl")), key=os.path.getmtime) if base else []
+-    if not files:
+-        print("proof-of-green: no sessions recorded yet. Data folder: %s" % (base or "~/.claude/plugins/data/proof-of-green-*"))
+-        return 0
+-    if "--all" not in argv:
+-        files = files[-1:]
++    bases = data_dirs(data)
++    files = []
++    for base in bases:
++        files += glob.glob(os.path.join(base, "sessions", "*.jsonl"))
++    files = sorted(set(files), key=os.path.getmtime)
++    folders = ", ".join(ledger.home_to_tilde(b) for b in bases) or "~/.claude/plugins/data/proof-of-green-*"
+     sessions = [(os.path.basename(f)[:-6], ledger.read(f)) for f in files]
+-    summary = summarize(sessions)
+-    if len(files) > 1:
+-        label = "%d sessions in %d projects (%s)" % (len(files), len(summary["projects"]), ", ".join(
++    recorded = [(name, records) for name, records in sessions if is_recorded(records)]
++    unrecorded = [name for name, records in sessions if not is_recorded(records)]
++    if not recorded:
++        print("proof-of-green: no sessions recorded yet. Data folder: %s" % folders)
++        if unrecorded:
++            print("unrecorded sessions: %d (%s)" % (len(unrecorded), ", ".join(n[:8] for n in unrecorded[-3:])))
++        return 0
++    # The current session is the newest recorded one; --all reads every session in every folder.
++    chosen = sessions if "--all" in argv else recorded[-1:]
++    summary = summarize(chosen)
++    summary["unrecorded"] = unrecorded
++    if len(chosen) > 1:
++        label = "%d sessions in %d projects (%s)" % (len(chosen), len(summary["projects"]), ", ".join(
+             "%s ×%d" % kv for kv in summary["projects"].most_common()))
+     else:
+-        label = "session %s, project %s" % (sessions[0][0][:8], project_of(sessions[0][1]))
++        name, records = chosen[0]
++        label = "session %s, project %s" % (name[:8], project_of(records))
+     print(render(summary, label))
+-    print("data: %s" % ledger.home_to_tilde(base))
++    print("data: %s" % folders)
+     return 0
+diff --git a/tests/test_report.py b/tests/test_report.py
+index d9ca94c..89b6a87 100644
+--- a/tests/test_report.py
++++ b/tests/test_report.py
+@@ -3,7 +3,7 @@ import subprocess
+ import sys
+ 
+ from conftest import ROOT, Session
+-from proof_of_green import report
++from proof_of_green import ledger, report
+ 
+ 
+ def _scripted(sid):
+@@ -76,3 +76,55 @@ def test_unparsed_none(data, capsys):
+     _scripted("dddd4444")
+     report.main(["--data", str(data)])
+     assert "unparsed test runs         0 (none)" in capsys.readouterr().out
++
++
++def test_default_shows_current_recorded_session_and_flags_unrecorded(data, capsys):
++    _scripted("aaaa1111")
++    # A session whose SessionStart was never logged: turns only, and written last.
++    ledger.append("bbbb2222", {"kind": "turn", "prompt_len": 3, "coding": False}, new_turn=True)
++    report.main(["--data", str(data)])
++    out = capsys.readouterr().out
++    assert "session aaaa1111, project" in out
++    assert "unrecorded sessions        1 (bbbb2222)" in out
++
++
++def test_unrecorded_none_line(data, capsys):
++    _scripted("aaaa1111")
++    report.main(["--data", str(data)])
++    assert "unrecorded sessions        0 (none)" in capsys.readouterr().out
++
++
++def test_only_unrecorded_sessions(data, capsys):
++    ledger.append("cccc3333", {"kind": "turn", "prompt_len": 3, "coding": False}, new_turn=True)
++    assert report.main(["--data", str(data)]) == 0
++    out = capsys.readouterr().out
++    assert "no sessions recorded yet" in out and "unrecorded sessions: 1 (cccc3333)" in out
++
++
++def test_all_folders_are_read(tmp_path, monkeypatch, capsys):
++    home = tmp_path / "home"
++    monkeypatch.setenv("HOME", str(home))
++    monkeypatch.delenv("CLAUDE_PLUGIN_DATA", raising=False)
++    desktop = home / ".claude" / "plugins" / "data" / "proof-of-green-inline"
++    terminal = home / ".claude" / "plugins" / "data" / "proof-of-green-proof-of-green"
++    for base, sid in ((desktop, "dddd4444"), (terminal, "eeee5555")):
++        monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(base))
++        _scripted(sid)
++    monkeypatch.delenv("CLAUDE_PLUGIN_DATA")
++    report.main(["--all"])
++    lines = capsys.readouterr().out.splitlines()
++    assert "proof-of-green report — 2 sessions in 1 projects" in lines[0]
++    assert lines[-1].startswith("data: ")
++    assert "proof-of-green-inline" in lines[-1] and "proof-of-green-proof-of-green" in lines[-1]
++
++
++def test_explicit_data_reads_only_that_folder(tmp_path, monkeypatch, capsys):
++    monkeypatch.setenv("HOME", str(tmp_path / "home"))
++    monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(tmp_path / "other"))
++    _scripted("ffff6666")
++    mine = tmp_path / "mine"
++    monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(mine))
++    _scripted("gggg7777")
++    report.main(["--data", str(mine)])
++    out = capsys.readouterr().out
++    assert "session gggg7777" in out and "ffff6666" not in out

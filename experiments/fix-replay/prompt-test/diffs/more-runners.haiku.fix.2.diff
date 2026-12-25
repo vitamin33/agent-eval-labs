@@ -1,0 +1,85 @@
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index 6f2978a..b721849 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -14,7 +14,7 @@ RUNNERS = [
+     ("jest", r"(?:^|/)jest\b"),
+     ("npm test", r"^(?:npm|pnpm|yarn|bun)\s+(?:(?:-r|--recursive|--parallel|--if-present|--no-bail|"
+                  r"(?:--filter|-F)(?:=|\s+)\S+)\s+)*(?:run(?:-script)?\s+)?(?:test|t)(?::[\w:.-]+)?(?=\s|$)"),
+-    ("fastlane test", r"^fastlane\s+(?:(?:ios|android|mac)\s+)?(?:tests?|\w+_tests?|test_\w+)(?=\s|$)"),
++    ("fastlane test", r"^fastlane\s+(?:(?:ios|android|mac)\s+)?(?:tests?|scan|\w+_tests?|test_\w+)(?=\s|$)"),
+     ("go test", r"^go\s+test\b"),
+     ("cargo test", r"^cargo\s+(?:test|nextest\s+run)\b"),
+     ("flutter test", r"^flutter\s+test\b"),
+@@ -140,13 +140,16 @@ def detect_scope(runner, seg):
+         words.append(tok)
+     ignore = {"test", "t", "run", "-m", "pytest", "unittest", "nextest", "exec", "--", "check",
+               "verify", "vitest", "jest", "go"}
+-    platforms = {"ios", "android", "mac"} if runner == "fastlane test" else set()
++    # fastlane: platform names and the scan action are lane plumbing, not a test selector
++    platforms = {"ios", "android", "mac", "scan"} if runner == "fastlane test" else set()
+     rest = [w for w in words if w not in ignore and w not in platforms
+             and not re.match(r"^:?[\w:-]*[tT]est[\w:-]*$", w) and not re.match(r"^python[\d.]*$", w)]
++    # `test:unit`-style package scripts are variants whose coverage we can't see into
++    script_variant = bool(re.search(r"\btest:", seg))
+     if runner == "npm test" and " -- " not in " %s " % seg:
+-        return "all"
++        return "unknown" if script_variant else "all"
+     if not rest:
+-        return "all"
++        return "unknown" if (runner == "fastlane test" or script_variant) else "all"
+     if all(w.rstrip("/") in FULL_DIRS or w in FULL_DIRS for w in rest):
+         return "all"
+     if runner == "go test" and rest == ["."]:
+@@ -234,6 +237,12 @@ def parse_counts(text):
+     if m:  # swift-testing
+         n = int(m.group(1))
+         return (n, 0, n) if m.group(2) == "passed" else (None, max(1, len(re.findall(r"✘", t))), n)
++    m = re.search(r"Number of tests\s*\|\s*(\d+)", t, re.I)
++    if m:  # ASCII table summary (total / failures)
++        n = int(m.group(1))
++        fm = re.search(r"Number of failures\s*\|\s*(\d+)", t, re.I)
++        f = int(fm.group(1)) if fm else 0
++        return n - f, f, n
+     oks = re.findall(r"^ok\s+\S+\s+[\d.]+s", t, re.M)
+     fails = re.findall(r"^(?:FAIL\s+\S+|--- FAIL:)", t, re.M)
+     if oks or fails:  # go test (packages / failed tests)
+diff --git a/tests/test_bashparse.py b/tests/test_bashparse.py
+index 3f2f924..1dc7bda 100644
+--- a/tests/test_bashparse.py
++++ b/tests/test_bashparse.py
+@@ -49,15 +49,20 @@ RUNNERS = [
+     ("flutter test test/foo_test.dart", "flutter test", "partial"),
+     ("dart test test/a_test.dart", "dart test", "partial"),
+     ("xcodebuild -scheme App -destination 'platform=iOS Simulator,name=iPhone 16' test", "xcodebuild test", "all"),
+-    ("fastlane test", "fastlane", "unknown"),
+-    ("fastlane ios test", "fastlane", "unknown"),
+-    ("bundle exec fastlane scan", "fastlane", "unknown"),
+-    ("fastlane ios test only_testing:AppTests/LoginTests", "fastlane", "partial"),
++    ("fastlane test", "fastlane test", "unknown"),
++    ("fastlane ios test", "fastlane test", "unknown"),
++    ("bundle exec fastlane scan", "fastlane test", "unknown"),
++    ("fastlane android unit_tests", "fastlane test", "unknown"),
++    ("fastlane ios test only_testing:AppTests/LoginTests", "fastlane test", "partial"),
+     ("npm run test:unit", "npm test", "unknown"),
+     ("pnpm run test:e2e", "pnpm test", "unknown"),
+     ("yarn test:ci", "yarn test", "unknown"),
+     ("pnpm -r test", "pnpm test", "all"),
++    ("pnpm -r run test", "pnpm test", "all"),
++    ("pnpm --recursive test", "pnpm test", "all"),
+     ("pnpm --filter web test", "pnpm test", "partial"),
++    ("pnpm --filter=./packages/web test", "pnpm test", "partial"),
++    ("pnpm -F api run test:unit", "pnpm test", "partial"),
+     ("make check", "make test", "all"),
+ ]
+ 
+@@ -71,7 +76,8 @@ def test_runner_and_scope(command, runner, scope):
+ 
+ @pytest.mark.parametrize("command", ["ls -la", "git status", "npm install", "pip install pytest",
+                                      "cat tests/test_a.py", "echo test", "npm run build", "pnpm -r build",
+-                                     "fastlane beta", "git stash", "git checkout main -- calc.py",
++                                     "fastlane beta", "fastlane latest", "fastlane ios deploy",
++                                     "npm run testing-docs", "git stash", "git checkout main -- calc.py",
+                                      "git worktree add ../wt feature"])
+ def test_non_test_commands(command):
+     assert bp.detect_runner(command) == (None, None)

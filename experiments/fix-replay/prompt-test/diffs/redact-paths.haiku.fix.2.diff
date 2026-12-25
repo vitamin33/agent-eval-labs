@@ -1,0 +1,64 @@
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index 425504b..529045b 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -56,21 +56,27 @@ FULL_DIRS = {"test", "tests", "spec", "__tests__", "./...", "...", "./"}
+ SECRET_NAME = r"[A-Za-z_]*(?:SECRET|TOKEN|KEY|PASSWORD|PASSWD|PWD|AUTH|CREDENTIAL)[A-Za-z0-9_]*"
+ 
+ 
+-def _is_existing_path(value):
+-    """True when a (possibly quoted) argument names an existing file or directory."""
++def _is_existing_path(value, cwd=None):
++    """True when a (possibly quoted) argument names an existing file or directory.
++
++    Relative values are resolved against cwd (the command's working directory).
++    """
+     v = value.strip("\"'")
+     if not v:
+         return False
+     try:
+-        return os.path.exists(os.path.expanduser(v))
++        p = os.path.expanduser(v)
++        if cwd and not os.path.isabs(p):
++            p = os.path.join(cwd, p)
++        return os.path.exists(p)
+     except (OSError, ValueError):
+         return False
+ 
+ 
+ def _mask_flag_value(repl_prefix):
+-    """Build a replacement that masks a flag's value unless it is an existing path."""
+-    def repl(m):
+-        if _is_existing_path(m.group(2)):
++    """Build a replacement (match, cwd) that masks a flag's value unless it is an existing path."""
++    def repl(m, cwd):
++        if _is_existing_path(m.group(2), cwd):
+             return m.group(0)
+         return m.group(1) + repl_prefix
+     return repl
+@@ -92,10 +98,13 @@ REDACTIONS = [
+ ]
+ 
+ 
+-def redact(command, limit=240):
++def redact(command, cwd=None, limit=240):
+     out = command or ""
+     for rx, repl in REDACTIONS:
+-        out = rx.sub(repl, out)
++        if callable(repl):  # path-aware rule: needs the working directory
++            out = rx.sub(lambda m, f=repl: f(m, cwd), out)
++        else:
++            out = rx.sub(repl, out)
+     out = " ".join(out.split())
+     return out if len(out) <= limit else out[:limit] + "…"
+ 
+@@ -297,7 +306,8 @@ def parse_bash(payload, test_command=None):
+     resp, text = response_text(payload)
+     code = None if background else exit_code(payload, resp, text)
+     runner, seg = detect_runner(command, test_command)
+-    rec = {"command": redact(command), "exit_code": code}
++    cwd = payload.get("cwd")
++    rec = {"command": redact(command, cwd if isinstance(cwd, str) else None), "exit_code": code}
+     if not runner:
+         rec["kind"] = "other"
+         if DEPLOY.search(command):

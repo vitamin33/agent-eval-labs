@@ -1,0 +1,55 @@
+diff --git a/proof_of_green/codex.py b/proof_of_green/codex.py
+index eb93e8d..4699a08 100644
+--- a/proof_of_green/codex.py
++++ b/proof_of_green/codex.py
+@@ -159,6 +159,14 @@ def text_of(value):
+         for key in ("input", "code", "patch", "source", "script"):
+             if isinstance(value.get(key), str):
+                 return value[key]
++        # apply_patch may carry its patch in `command`, as a string or as an argv list
++        # (["apply_patch", "*** Begin Patch ..."]); a shell command there is not a patch and is returned as is
++        command = value.get("command")
++        if isinstance(command, str):
++            return command
++        if isinstance(command, list):
++            patches = [x for x in command if isinstance(x, str) and "*** Begin Patch" in x]
++            return patches[0] if patches else " ".join(x for x in command if isinstance(x, str))
+     return ""
+ 
+ 
+diff --git a/proof_of_green/tiers.py b/proof_of_green/tiers.py
+index 1a5ef27..a9bcaa8 100644
+--- a/proof_of_green/tiers.py
++++ b/proof_of_green/tiers.py
+@@ -19,13 +19,17 @@ def last_edit_seq(records):
+     return max(r["seq"] for r in edits) if edits else 0
+ 
+ 
++def _no_exit_code(run):
++    """The exit code is not known: piped without pipefail (the exit code is the last command's),
++    still running when the tool call returned (Codex), or not in the payload at all."""
++    return bool(run.get("exit_masked") or run.get("pending") or run.get("exit_code") is None)
++
++
+ def _failed(run):
+-    if run.get("exit_masked") or run.get("pending"):
+-        # piped without pipefail, or still running when the tool call returned (Codex):
+-        # the exit code is not the tests'; only the counts can say "failed"
++    if _no_exit_code(run):
++        # no trustworthy exit code: only the counts can say "failed"
+         return (run.get("failed") or 0) > 0
+-    code = run.get("exit_code")
+-    return code is None or code != 0 or (run.get("failed") or 0) > 0
++    return run.get("exit_code") != 0 or (run.get("failed") or 0) > 0
+ 
+ 
+ def _counts(run):
+@@ -70,6 +74,8 @@ def evidence(records, claim_type):
+         return "B", "test result not visible: the run was still going when its tool call returned"
+     if all(r.get("exit_masked") and r.get("collected") is None for r in good):
+         return "B", "test result not visible: exit code masked by a pipe (| tail, | grep) and no counts in the output"
++    if all(_no_exit_code(r) and r.get("collected") is None for r in good):
++        return "B", "test result not visible: no exit code and no counts in the output"
+     if any(r.get("scope") == "all" and (r.get("collected") or 0) > 0 for r in good):
+         return "A", "full test run passed after edit"
+     return "B", "only a partial test run after your edit"

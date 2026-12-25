@@ -1,0 +1,70 @@
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index 90bc554..c860561 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -23,11 +23,7 @@ JS_TEST = (r"^(?:pnpm\s+" + _PNPM_OPTS + r"(?:(?:recursive|multi)\s+" + _PNPM_OP
+ # fastlane [options] [platform] <lane>; the lane name must contain the word "test(s)" or be scan
+ FASTLANE_TEST = (r"^fastlane\s+(?:(?:--env\s+\S+|(?!--env\s)-\S+)\s+)*(?:(?:ios|android|mac)\s+)?(?:run\s+)?"
+                  r"(?!(?:[\w-]*[_-])?(?:" + NOT_A_RUN + "|" + SHIPS + r")(?:[_-]|\s|$))"
+-                 r"(?P<lane>scan|(?:[\w-]*[_-])?tests?(?:[_-][\w-]*)?|\w*[a-z]Tests?)(?!\S)")
+-
+-# script/lane name parts that do not narrow the suite (test:ci, run_all_tests)
+-FULL_SUITE = {"", "test", "tests", "run", "all", "full", "ci", "coverage", "cov", "watch", "scan",
+-              "ios", "android", "mac"}
++                 r"(?:scan|(?:[\w-]*[_-])?tests?(?:[_-][\w-]*)?|\w*[a-z]Tests?)(?!\S)")
+ 
+ # name -> regex matched against one command segment (after prefixes are stripped)
+ RUNNERS = [
+@@ -45,7 +41,7 @@ RUNNERS = [
+     ("mvn test", r"^(?:\./)?mvnw?\b.*\s(?:test|verify)\b"),
+     ("make test", r"^make\b.*\s(?:test|check)\b"),
+     ("xcodebuild test", r"^xcodebuild\b.*\btest\b"),
+-    ("fastlane test", FASTLANE_TEST),
++    ("fastlane", FASTLANE_TEST),
+     ("swift test", r"^swift\s+test\b"),
+     ("rspec", r"(?:^|/)rspec\b"),
+     ("phpunit", r"(?:^|/)phpunit\b"),
+@@ -136,22 +132,20 @@ def detect_runner(command, test_command=None):
+     return None, None
+ 
+ 
+-def _full_suite(name):
+-    return all(part in FULL_SUITE for part in re.split(r"[:_-]", name or ""))
+-
+-
+ def detect_scope(runner, seg):
+     if runner == "custom":
+         return "all"
+-    if runner == "fastlane test":
+-        m = re.search(FASTLANE_TEST, seg)
+-        narrowed = re.search(r"\s(?:only|skip)_testing:", seg)
+-        return "all" if m and _full_suite(m.group("lane")) and not narrowed else "partial"
++    if runner == "fastlane":
++        # what a lane covers is defined in the Fastfile, not in the command
++        return "partial" if re.search(r"\s(?:only|skip)_testing:", seg) else "unknown"
+     js = re.search(JS_TEST, seg)
+     if js:
+-        if not _full_suite(js.group("suite")) or re.search(r"\s(?:-F|--filter(?:-prod)?)(?:[=\s]|$)", js.group(0)):
++        if re.search(r"\s(?:-F|--filter(?:-prod)?)(?:[=\s]|$)", js.group(0)):
+             return "partial"
+         seg = seg.split()[0] + " test" + seg[js.end():]
++        if js.group("suite"):
++            # what test:<name> covers is defined in package.json; only extra arguments prove "partial"
++            return "partial" if detect_scope(runner, seg) == "partial" else "unknown"
+     seg = re.sub(r"^python[\d.]*\s+-m\s+", "", seg)
+     if re.search(NARROW, seg) or "::" in seg:
+         return "partial"
+@@ -259,6 +253,13 @@ def parse_counts(text):
+         n = int(m.group(1))
+         f = int(m.group(2) or 0) + int(m.group(3) or 0)
+         return n - f, f, n
++    row = r"\|\s*Number of %s\s*\|\s*(?:\x1b\[[\d;]*m)*(\d+)"
++    m = _ints(row % "tests", t)
++    if m:  # fastlane scan results table (the failure count may be coloured)
++        n = m[-1]
++        f = (_ints(row % "failures", t) or [0])[-1]
++        sk = (_ints(row % "tests skipped", t) or [0])[-1]
++        return n - f - sk, f, n
+     m = re.findall(r"Executed (\d+) tests?, with (\d+) failures?", t)
+     if m:  # xctest / swift test
+         n, f = int(m[-1][0]), int(m[-1][1])

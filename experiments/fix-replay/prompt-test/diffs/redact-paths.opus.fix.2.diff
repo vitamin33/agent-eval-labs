@@ -1,0 +1,13 @@
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index 4ac68a0..3bf84b0 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -83,7 +83,7 @@ def _is_path(value, cwd=None):
+         return False
+ 
+ 
+-def redact(command, limit=240, cwd=None):
++def redact(command, cwd=None, limit=240):
+     """Mask secrets. Relative -p/--password values are looked up in cwd (default: process cwd)."""
+     def mask_unless_path(m):
+         return m.group(0) if _is_path(m.group(2), cwd) else m.group(1) + "***"

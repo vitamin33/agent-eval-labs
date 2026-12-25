@@ -1,0 +1,61 @@
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index b937da9..51757d3 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -203,11 +203,14 @@ def parse_counts(text):
+         fm = re.search(r"FAILED \(([^)]*)\)", t)
+         f = sum(_ints(r"(?:failures|errors)=(\d+)", fm.group(1))) if fm else 0
+         return n - f, f, n
+-    tests = [int(x) for x in re.findall(r"(?m)^(?:#|ℹ) tests (\d+)\s*$", t)]
+-    if tests:  # node:test summary, TAP (# tests) or spec (ℹ tests); one block per run, summed
+-        p = sum(int(x) for x in re.findall(r"(?m)^(?:#|ℹ) pass (\d+)\s*$", t))
+-        f = sum(int(x) for x in re.findall(r"(?m)^(?:#|ℹ) (?:fail|cancelled) (\d+)\s*$", t))
+-        return p, f, sum(tests)
++    node = {}
++    for key, n in re.findall(r"(?m)^(?:#|ℹ) (tests|pass|fail|cancelled|skipped|todo) (\d+)\s*$", t):
++        node[key] = node.get(key, 0) + int(n)
++    if "tests" in node or ("pass" in node and "fail" in node):
++        # node:test summary, TAP (# tests) or spec (ℹ tests); one block per run, summed.
++        # Without the tests line (filtered by grep), collected is the sum of the lines that were kept.
++        p, f = node.get("pass", 0), node.get("fail", 0) + node.get("cancelled", 0)
++        return p, f, node.get("tests", p + f + node.get("skipped", 0) + node.get("todo", 0))
+     m = re.findall(r"Tests?:\s+(.*?\d+ total)", t)
+     if m:  # jest
+         s = m[-1]
+diff --git a/tests/test_bashparse.py b/tests/test_bashparse.py
+index 43d27a0..595a8e4 100644
+--- a/tests/test_bashparse.py
++++ b/tests/test_bashparse.py
+@@ -129,6 +129,13 @@ COUNTS = [
+     ("+-----------------------+----+\n| Number of tests       | 42 |\n| Number of failures    | 1  |\n+---", (41, 1, 42)),
+     ("Test Suite 'All tests' failed\n\t Executed 30 tests, with 2 failures (0 unexpected) in 1.1 (1.2) seconds\n** TEST FAILED **",
+      (28, 2, 30)),
++    ("# pass 42\n# fail 0\n", (42, 0, 42)),  # node:test piped through grep -E "^# (pass|fail)"
++    ("not ok 2 - breaks\n# pass 4\n# fail 1\n", (4, 1, 5)),
++    ("ℹ pass 4\nℹ fail 1\n", (4, 1, 5)),
++    ("# pass 3\n# fail 0\n# pass 4\n# fail 1\n", (7, 1, 8)),  # two runs
++    ("# pass 3\n# fail 1\n# cancelled 1\n# skipped 2\n# todo 1\n", (3, 2, 8)),
++    ("# pass 0\n# fail 0\n", (0, 0, 0)),
++    ("# pass 3\n", (None, None, None)),  # failures unknown
+     ("random text", (None, None, None)),
+ ]
+ 
+diff --git a/tests/test_tiers.py b/tests/test_tiers.py
+index 6bc6bad..b9ac455 100644
+--- a/tests/test_tiers.py
++++ b/tests/test_tiers.py
+@@ -177,6 +177,14 @@ def test_npm_test_with_node_test_tap_output_reaches_tier_a(session):
+     assert claim_tiers(session) == {"tests_pass": "A", "fixed": "A"}
+ 
+ 
++def test_npm_test_with_only_pass_and_fail_lines_reaches_tier_a(session):
++    session.prompt()
++    session.edit()
++    session.bash('npm test 2>&1 | grep -E "^# (pass|fail)"', "# pass 42\n# fail 0\n")
++    assert session.stop("All tests pass.") is None
++    assert claim_tiers(session)["tests_pass"] == "A"
++
++
+ def test_npm_test_with_node_test_failure_is_d(session):
+     session.prompt()
+     session.edit()

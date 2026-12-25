@@ -1,0 +1,78 @@
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index eeb486f..425504b 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -2,6 +2,7 @@
+ 
+ Raw output is only read here, never returned or stored.
+ """
++import os
+ import re
+ import shlex
+ 
+@@ -53,12 +54,37 @@ NARROW = r"(?:^|\s)(?:-k|-t|-m|-run|--filter|--tests|--testNamePattern|--testPat
+ FULL_DIRS = {"test", "tests", "spec", "__tests__", "./...", "...", "./"}
+ 
+ SECRET_NAME = r"[A-Za-z_]*(?:SECRET|TOKEN|KEY|PASSWORD|PASSWD|PWD|AUTH|CREDENTIAL)[A-Za-z0-9_]*"
++
++
++def _is_existing_path(value):
++    """True when a (possibly quoted) argument names an existing file or directory."""
++    v = value.strip("\"'")
++    if not v:
++        return False
++    try:
++        return os.path.exists(os.path.expanduser(v))
++    except (OSError, ValueError):
++        return False
++
++
++def _mask_flag_value(repl_prefix):
++    """Build a replacement that masks a flag's value unless it is an existing path."""
++    def repl(m):
++        if _is_existing_path(m.group(2)):
++            return m.group(0)
++        return m.group(1) + repl_prefix
++    return repl
++
++
+ REDACTIONS = [
+     (re.compile(r"(?<![\w-])(" + SECRET_NAME + r")=(\"[^\"]*\"|'[^']*'|\S+)", re.I), r"\1=***"),
+     (re.compile(r"(\w+://)[^\s/@:]+:[^\s/@]+@"), r"\1***@"),
+     (re.compile(r"((?:token|password|passwd|secret|api_?key|access_?key)=)[^\s&'\"]+", re.I), r"\1***"),
+-    (re.compile(r"(--(?:password|passwd|token|api-key|apikey|secret)(?:=|\s+))(\"[^\"]*\"|'[^']*'|\S+)", re.I), r"\1***"),
+-    (re.compile(r"(?<!\S)(-p)\s+(?!-)(\"[^\"]*\"|'[^']*'|\S+)"), r"\1 ***"),
++    # --password is masked only when its value is not an existing path
++    (re.compile(r"(--password(?:=|\s+))(\"[^\"]*\"|'[^']*'|\S+)", re.I), _mask_flag_value("***")),
++    (re.compile(r"(--(?:passwd|token|api-key|apikey|secret)(?:=|\s+))(\"[^\"]*\"|'[^']*'|\S+)", re.I), r"\1***"),
++    # -p is masked only when its value is not an existing path
++    (re.compile(r"(?<!\S)(-p\s+)(?!-)(\"[^\"]*\"|'[^']*'|\S+)"), _mask_flag_value("***")),
+     (re.compile(r"\b(mysql|mariadb|mysqldump)\b([^|;&]*?\s)-p(?!\*)\S+"), r"\1\2-p***"),
+     (re.compile(r"(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", re.I), r"\1 ***"),
+     (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_\w{10,}|"
+diff --git a/tests/test_bashparse.py b/tests/test_bashparse.py
+index 37bcd96..bf42499 100644
+--- a/tests/test_bashparse.py
++++ b/tests/test_bashparse.py
+@@ -157,3 +157,21 @@ def test_redaction(raw, secret):
+ def test_redaction_keeps_harmless_commands():
+     assert bp.redact("pytest -q tests/") == "pytest -q tests/"
+     assert bp.redact("mkdir -p build && make test") == "mkdir -p *** && make test"
++
++
++def test_dash_p_existing_path_is_kept(tmp_path):
++    d = tmp_path / "build"
++    d.mkdir()
++    assert bp.redact(f"mkdir -p {d}") == f"mkdir -p {d}"
++    assert bp.redact(f"mkdir -p '{d}' && make test") == f"mkdir -p '{d}' && make test"
++
++
++def test_password_existing_path_is_kept(tmp_path):
++    f = tmp_path / "pw.txt"
++    f.write_text("x")
++    assert bp.redact(f"tool --password {f}") == f"tool --password {f}"
++
++
++def test_dash_p_non_path_is_still_redacted(tmp_path):
++    assert bp.redact("mysql -u root -p hunter2 db") == "mysql -u root -p *** db"
++    assert bp.redact("tool --password hunter2") == "tool --password ***"

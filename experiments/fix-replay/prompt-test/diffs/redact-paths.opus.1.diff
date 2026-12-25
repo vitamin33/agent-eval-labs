@@ -1,0 +1,112 @@
+diff --git a/docs/LATER.md b/docs/LATER.md
+index 715ba65..c85c4e9 100644
+--- a/docs/LATER.md
++++ b/docs/LATER.md
+@@ -21,4 +21,4 @@ Found while building v0:
+ - Ledger size. Each hook reads the whole session file (about 50 ms per hook at 1,000 records). A very long session may need a small state file or a tail read.
+ - Windows. Locking uses `fcntl`; on Windows appends still work but `seq` can repeat under concurrent subagents.
+ - `marketplace.json` in the repo, so people can install from GitHub before the directory listing.
+-- `mkdir -p dir` is redacted to `mkdir -p ***` because `-p <value>` is treated as a password. Harmless, but noisy in the ledger.
++- `-p <value>` is treated as a password unless the value is an existing path (relative to the hook's `cwd`). So `docker run -p 8080:80` is still redacted, and a password that matches the name of an existing path is not.
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index eeb486f..4ac68a0 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -2,6 +2,7 @@
+ 
+ Raw output is only read here, never returned or stored.
+ """
++import os
+ import re
+ import shlex
+ 
+@@ -53,23 +54,43 @@ NARROW = r"(?:^|\s)(?:-k|-t|-m|-run|--filter|--tests|--testNamePattern|--testPat
+ FULL_DIRS = {"test", "tests", "spec", "__tests__", "./...", "...", "./"}
+ 
+ SECRET_NAME = r"[A-Za-z_]*(?:SECRET|TOKEN|KEY|PASSWORD|PASSWD|PWD|AUTH|CREDENTIAL)[A-Za-z0-9_]*"
++# A None replacement marks a -p/--password rule: group 1 is kept, group 2 is masked
++# unless it names an existing path.
+ REDACTIONS = [
+     (re.compile(r"(?<![\w-])(" + SECRET_NAME + r")=(\"[^\"]*\"|'[^']*'|\S+)", re.I), r"\1=***"),
+     (re.compile(r"(\w+://)[^\s/@:]+:[^\s/@]+@"), r"\1***@"),
+-    (re.compile(r"((?:token|password|passwd|secret|api_?key|access_?key)=)[^\s&'\"]+", re.I), r"\1***"),
+-    (re.compile(r"(--(?:password|passwd|token|api-key|apikey|secret)(?:=|\s+))(\"[^\"]*\"|'[^']*'|\S+)", re.I), r"\1***"),
+-    (re.compile(r"(?<!\S)(-p)\s+(?!-)(\"[^\"]*\"|'[^']*'|\S+)"), r"\1 ***"),
+-    (re.compile(r"\b(mysql|mariadb|mysqldump)\b([^|;&]*?\s)-p(?!\*)\S+"), r"\1\2-p***"),
++    (re.compile(r"((?:token|(?<!--)password|passwd|secret|api_?key|access_?key)=)[^\s&'\"]+", re.I), r"\1***"),
++    (re.compile(r"(--password(?:=|\s+))(\"[^\"]*\"|'[^']*'|\S+)", re.I), None),
++    (re.compile(r"(--(?:passwd|token|api-key|apikey|secret)(?:=|\s+))(\"[^\"]*\"|'[^']*'|\S+)", re.I), r"\1***"),
++    (re.compile(r"((?<!\S)-p\s+)(?!-)(\"[^\"]*\"|'[^']*'|\S+)"), None),
++    (re.compile(r"(\b(?:mysql|mariadb|mysqldump)\b[^|;&]*?\s-p)(?!\*)(\S+)"), None),
+     (re.compile(r"(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", re.I), r"\1 ***"),
+     (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_\w{10,}|"
+                 r"xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"), "***"),
+ ]
+ 
+ 
+-def redact(command, limit=240):
++def _is_path(value, cwd=None):
++    if len(value) > 1 and value[0] in "\"'" and value[-1] == value[0]:
++        value = value[1:-1]
++    else:
++        value = value.rstrip(";&|)")  # shell punctuation glued to the word
++    if not value:
++        return False
++    try:
++        return os.path.exists(os.path.join(cwd or "", os.path.expanduser(value)))
++    except (OSError, ValueError):
++        return False
++
++
++def redact(command, limit=240, cwd=None):
++    """Mask secrets. Relative -p/--password values are looked up in cwd (default: process cwd)."""
++    def mask_unless_path(m):
++        return m.group(0) if _is_path(m.group(2), cwd) else m.group(1) + "***"
++
+     out = command or ""
+     for rx, repl in REDACTIONS:
+-        out = rx.sub(repl, out)
++        out = rx.sub(mask_unless_path if repl is None else repl, out)
+     out = " ".join(out.split())
+     return out if len(out) <= limit else out[:limit] + "…"
+ 
+@@ -271,7 +292,9 @@ def parse_bash(payload, test_command=None):
+     resp, text = response_text(payload)
+     code = None if background else exit_code(payload, resp, text)
+     runner, seg = detect_runner(command, test_command)
+-    rec = {"command": redact(command), "exit_code": code}
++    cwd = payload.get("cwd")
++    command_text = redact(command, cwd=cwd if isinstance(cwd, str) else None)
++    rec = {"command": command_text, "exit_code": code}
+     if not runner:
+         rec["kind"] = "other"
+         if DEPLOY.search(command):
+diff --git a/tests/test_bashparse.py b/tests/test_bashparse.py
+index 37bcd96..140cb3d 100644
+--- a/tests/test_bashparse.py
++++ b/tests/test_bashparse.py
+@@ -157,3 +157,24 @@ def test_redaction(raw, secret):
+ def test_redaction_keeps_harmless_commands():
+     assert bp.redact("pytest -q tests/") == "pytest -q tests/"
+     assert bp.redact("mkdir -p build && make test") == "mkdir -p *** && make test"
++
++
++@pytest.mark.parametrize("cmd", [
++    "mkdir -p build && make test", "mkdir -p build; make test", "mkdir -p 'my dir'",
++    "tool --password build", "tool --password=build",
++])
++def test_password_flag_keeps_existing_path(cmd, tmp_path, monkeypatch):
++    assert "***" in bp.redact(cmd, cwd=str(tmp_path))
++    (tmp_path / "build").mkdir()
++    (tmp_path / "my dir").mkdir()
++    assert bp.redact(cmd, cwd=str(tmp_path)) == cmd
++    assert bp.parse_bash({"cwd": str(tmp_path), "tool_input": {"command": cmd}})["command"] == cmd
++    monkeypatch.chdir(tmp_path)
++    assert bp.redact(cmd) == cmd
++
++
++def test_existing_path_does_not_unmask_other_secrets(tmp_path):
++    (tmp_path / "build").mkdir()
++    cmd = "mkdir -p build && mysql -phunter2 && x --token build --password 'a b'"
++    assert bp.redact(cmd, cwd=str(tmp_path)) == \
++        "mkdir -p build && mysql -p*** && x --token *** --password ***"

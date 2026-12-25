@@ -1,0 +1,87 @@
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index 425504b..e0d84d1 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -56,35 +56,45 @@ FULL_DIRS = {"test", "tests", "spec", "__tests__", "./...", "...", "./"}
+ SECRET_NAME = r"[A-Za-z_]*(?:SECRET|TOKEN|KEY|PASSWORD|PASSWD|PWD|AUTH|CREDENTIAL)[A-Za-z0-9_]*"
+ 
+ 
+-def _is_existing_path(value):
+-    """True when a (possibly quoted) argument names an existing file or directory."""
++def _is_existing_path(value, cwd=None):
++    """True when a (possibly quoted) argument names an existing file or directory.
++
++    Relative values are resolved against cwd (the tool call's working directory).
++    """
+     v = value.strip("\"'")
+     if not v:
+         return False
+     try:
+-        return os.path.exists(os.path.expanduser(v))
++        p = os.path.expanduser(v)
++        if cwd and not os.path.isabs(p):
++            p = os.path.join(cwd, p)
++        return os.path.exists(p)
+     except (OSError, ValueError):
+         return False
+ 
+ 
+-def _mask_flag_value(repl_prefix):
+-    """Build a replacement that masks a flag's value unless it is an existing path."""
+-    def repl(m):
+-        if _is_existing_path(m.group(2)):
++class _PathMask:
++    """Replacement that masks a flag's value unless the value is an existing path."""
++
++    def __init__(self, prefix):
++        self.prefix = prefix
++
++    def __call__(self, m, cwd):
++        if _is_existing_path(m.group(2), cwd):
+             return m.group(0)
+-        return m.group(1) + repl_prefix
+-    return repl
++        return m.group(1) + self.prefix
+ 
+ 
++# (pattern, replacement); a _PathMask replacement needs the cwd, see redact()
+ REDACTIONS = [
+     (re.compile(r"(?<![\w-])(" + SECRET_NAME + r")=(\"[^\"]*\"|'[^']*'|\S+)", re.I), r"\1=***"),
+     (re.compile(r"(\w+://)[^\s/@:]+:[^\s/@]+@"), r"\1***@"),
+     (re.compile(r"((?:token|password|passwd|secret|api_?key|access_?key)=)[^\s&'\"]+", re.I), r"\1***"),
+     # --password is masked only when its value is not an existing path
+-    (re.compile(r"(--password(?:=|\s+))(\"[^\"]*\"|'[^']*'|\S+)", re.I), _mask_flag_value("***")),
++    (re.compile(r"(--password(?:=|\s+))(\"[^\"]*\"|'[^']*'|\S+)", re.I), _PathMask("***")),
+     (re.compile(r"(--(?:passwd|token|api-key|apikey|secret)(?:=|\s+))(\"[^\"]*\"|'[^']*'|\S+)", re.I), r"\1***"),
+     # -p is masked only when its value is not an existing path
+-    (re.compile(r"(?<!\S)(-p\s+)(?!-)(\"[^\"]*\"|'[^']*'|\S+)"), _mask_flag_value("***")),
++    (re.compile(r"(?<!\S)(-p\s+)(?!-)(\"[^\"]*\"|'[^']*'|\S+)"), _PathMask("***")),
+     (re.compile(r"\b(mysql|mariadb|mysqldump)\b([^|;&]*?\s)-p(?!\*)\S+"), r"\1\2-p***"),
+     (re.compile(r"(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", re.I), r"\1 ***"),
+     (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_\w{10,}|"
+@@ -92,10 +102,13 @@ REDACTIONS = [
+ ]
+ 
+ 
+-def redact(command, limit=240):
++def redact(command, cwd=None, limit=240):
+     out = command or ""
+     for rx, repl in REDACTIONS:
+-        out = rx.sub(repl, out)
++        if isinstance(repl, _PathMask):
++            out = rx.sub(lambda m: repl(m, cwd), out)
++        else:
++            out = rx.sub(repl, out)
+     out = " ".join(out.split())
+     return out if len(out) <= limit else out[:limit] + "…"
+ 
+@@ -297,7 +310,8 @@ def parse_bash(payload, test_command=None):
+     resp, text = response_text(payload)
+     code = None if background else exit_code(payload, resp, text)
+     runner, seg = detect_runner(command, test_command)
+-    rec = {"command": redact(command), "exit_code": code}
++    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
++    rec = {"command": redact(command, cwd), "exit_code": code}
+     if not runner:
+         rec["kind"] = "other"
+         if DEPLOY.search(command):

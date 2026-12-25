@@ -1,0 +1,44 @@
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index 4bb600c..cd73445 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -316,13 +316,15 @@ def exit_code(payload, resp, text):
+             val = resp.get(key)
+             if isinstance(val, int) and not isinstance(val, bool):
+                 return val
+-        if resp.get("interrupted") is True:
+-            return None
++        if resp.get("interrupted") is True or ("exit_code" in resp and resp["exit_code"] is None):
++            return None  # the result is not readable: the exit code is unknown, not 0
+     m = re.search(r"exit(?:ed with)? code[:\s]+(\d+)", text or "", re.I)
+     if m:
+         return int(m.group(1))
+     if payload.get("hook_event_name") == "PostToolUseFailure":
+         return 1
++    if not isinstance(resp, dict) and not (text or "").strip():
++        return None  # no exit code and no output to judge by (Codex): unknown, not 0
+     return 0
+ 
+ 
+@@ -336,6 +338,8 @@ def parse_bash(payload, test_command=None):
+     runner, seg = detect_runner(command, test_command)
+     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+     rec = {"command": redact(command, cwd), "exit_code": code}
++    if code is None:
++        rec["exit_unknown"] = True
+     if not runner:
+         rec["kind"] = "other"
+         if DEPLOY.search(command):
+diff --git a/proof_of_green/hooks.py b/proof_of_green/hooks.py
+index a19c277..d5f3326 100644
+--- a/proof_of_green/hooks.py
++++ b/proof_of_green/hooks.py
+@@ -166,7 +166,7 @@ def _codex_result_payload(cmd, workdir, p, res):
+     payload = {"tool_input": {"command": cmd}, "cwd": workdir or p.get("cwd")}
+     if res is None or res["exit_code"] is None:
+         # result not readable or still running: the command ran; a test run counts with an unknown outcome
+-        payload["tool_response"] = {"stdout": (res or {}).get("output", ""), "exit_code": 0}
++        payload["tool_response"] = {"stdout": (res or {}).get("output", ""), "exit_code": None}
+     else:
+         payload["tool_response"] = {"stdout": res["output"], "exit_code": res["exit_code"]}
+         if res["exit_code"]:

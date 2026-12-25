@@ -1,0 +1,129 @@
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index afdad55..90bc554 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -6,13 +6,36 @@ import os
+ import re
+ import shlex
+ 
++# words in a script or lane name that mean "prepares or ships something", not "runs the tests"
++NOT_A_RUN = r"(?:setup|teardown|prepare|install|build|clean|seed|create|generate|update|lint|format|typecheck|" \
++            r"report|serve|start|stop)"
++SHIPS = r"(?:upload|deploy|release|publish|distribute|submit|beta|flight|register)"
++
++# npm/pnpm/yarn/bun up to and including the script name. Options that take a separate value are
++# listed, so that `pnpm --filter test build` is not read as running "test".
++_PNPM_VALUE = r"(?:--filter(?:-prod)?|-F|-C|--dir|--workspace-concurrency|--reporter|--loglevel)"
++_PNPM_OPTS = r"(?:(?:" + _PNPM_VALUE + r"\s+\S+|(?!" + _PNPM_VALUE + r"\s)-\S+)\s+)*"
++_RUN_OPTS = r"(?:(?:-s|--silent|--if-present)\s+)*"
++JS_TEST = (r"^(?:pnpm\s+" + _PNPM_OPTS + r"(?:(?:recursive|multi)\s+" + _PNPM_OPTS + r")?(?:run\s+" + _PNPM_OPTS + r")?"
++           r"|(?:npm|yarn|bun)\s+" + _RUN_OPTS + r"(?:run(?:-script)?\s+" + _RUN_OPTS + r")?)"
++           r"(?:test(?!\S*[:_-]" + NOT_A_RUN + r"(?:[:_-]|\s|$))(?P<suite>(?::[\w.-]+)+)(?!\S)|(?:test|t)\b(?!:))")
++
++# fastlane [options] [platform] <lane>; the lane name must contain the word "test(s)" or be scan
++FASTLANE_TEST = (r"^fastlane\s+(?:(?:--env\s+\S+|(?!--env\s)-\S+)\s+)*(?:(?:ios|android|mac)\s+)?(?:run\s+)?"
++                 r"(?!(?:[\w-]*[_-])?(?:" + NOT_A_RUN + "|" + SHIPS + r")(?:[_-]|\s|$))"
++                 r"(?P<lane>scan|(?:[\w-]*[_-])?tests?(?:[_-][\w-]*)?|\w*[a-z]Tests?)(?!\S)")
++
++# script/lane name parts that do not narrow the suite (test:ci, run_all_tests)
++FULL_SUITE = {"", "test", "tests", "run", "all", "full", "ci", "coverage", "cov", "watch", "scan",
++              "ios", "android", "mac"}
++
+ # name -> regex matched against one command segment (after prefixes are stripped)
+ RUNNERS = [
+     ("pytest", r"(?:^|/)py\.?test\b|\bpython[\d.]*\s+-m\s+pytest\b"),
+     ("unittest", r"\bpython[\d.]*\s+-m\s+unittest\b"),
+     ("vitest", r"(?:^|/)vitest\b"),
+     ("jest", r"(?:^|/)jest\b"),
+-    ("npm test", r"^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|t)\b(?!:)"),
++    ("npm test", JS_TEST),
+     ("go test", r"^go\s+test\b"),
+     ("cargo test", r"^cargo\s+(?:test|nextest\s+run)\b"),
+     ("flutter test", r"^flutter\s+test\b"),
+@@ -22,6 +45,7 @@ RUNNERS = [
+     ("mvn test", r"^(?:\./)?mvnw?\b.*\s(?:test|verify)\b"),
+     ("make test", r"^make\b.*\s(?:test|check)\b"),
+     ("xcodebuild test", r"^xcodebuild\b.*\btest\b"),
++    ("fastlane test", FASTLANE_TEST),
+     ("swift test", r"^swift\s+test\b"),
+     ("rspec", r"(?:^|/)rspec\b"),
+     ("phpunit", r"(?:^|/)phpunit\b"),
+@@ -112,9 +136,22 @@ def detect_runner(command, test_command=None):
+     return None, None
+ 
+ 
++def _full_suite(name):
++    return all(part in FULL_SUITE for part in re.split(r"[:_-]", name or ""))
++
++
+ def detect_scope(runner, seg):
+     if runner == "custom":
+         return "all"
++    if runner == "fastlane test":
++        m = re.search(FASTLANE_TEST, seg)
++        narrowed = re.search(r"\s(?:only|skip)_testing:", seg)
++        return "all" if m and _full_suite(m.group("lane")) and not narrowed else "partial"
++    js = re.search(JS_TEST, seg)
++    if js:
++        if not _full_suite(js.group("suite")) or re.search(r"\s(?:-F|--filter(?:-prod)?)(?:[=\s]|$)", js.group(0)):
++            return "partial"
++        seg = seg.split()[0] + " test" + seg[js.end():]
+     seg = re.sub(r"^python[\d.]*\s+-m\s+", "", seg)
+     if re.search(NARROW, seg) or "::" in seg:
+         return "partial"
+diff --git a/tests/test_bashparse.py b/tests/test_bashparse.py
+index 0565ab3..0eea895 100644
+--- a/tests/test_bashparse.py
++++ b/tests/test_bashparse.py
+@@ -44,6 +44,28 @@ RUNNERS = [
+     ("bundle exec rspec spec/models/user_spec.rb", "rspec", "partial"),
+     ("vendor/bin/phpunit", "phpunit", "all"),
+     ("vendor/bin/phpunit --filter testLogin", "phpunit", "partial"),
++    ("npm run test:unit", "npm test", "partial"),
++    ("npm run test:unit:coverage 2>&1 | tail -5", "npm test", "partial"),
++    ("npm run test:ci", "npm test", "all"),
++    ("npm run test:all -- auth", "npm test", "partial"),
++    ("yarn test:e2e", "yarn test", "partial"),
++    ("bun run test:all", "bun test", "all"),
++    ("pnpm test:ci", "pnpm test", "all"),
++    ("pnpm -r test", "pnpm test", "all"),
++    ("pnpm -r --workspace-concurrency 1 run --if-present test", "pnpm test", "all"),
++    ("pnpm recursive run test", "pnpm test", "all"),
++    ("pnpm run -r test:unit", "pnpm test", "partial"),
++    ("pnpm -C apps/web test", "pnpm test", "all"),
++    ("pnpm --filter web test", "pnpm test", "partial"),
++    ("pnpm --filter=@acme/web run test", "pnpm test", "partial"),
++    ("pnpm -F './packages/**' test:ci", "pnpm test", "partial"),
++    ("fastlane test", "fastlane test", "all"),
++    ("cd ios && bundle exec fastlane ios test", "fastlane test", "all"),
++    ("fastlane --env ci run_tests device:'iPhone 16'", "fastlane test", "all"),
++    ("fastlane scan", "fastlane test", "all"),
++    ("fastlane run run_tests only_testing:AppTests/LoginTests", "fastlane test", "partial"),
++    ("fastlane ios unit_tests", "fastlane test", "partial"),
++    ("fastlane uiTests", "fastlane test", "partial"),
+ ]
+ 
+ 
+@@ -55,7 +77,11 @@ def test_runner_and_scope(command, runner, scope):
+ 
+ 
+ @pytest.mark.parametrize("command", ["ls -la", "git status", "npm install", "pip install pytest",
+-                                     "cat tests/test_a.py", "npm run test:e2e:setup", "echo test"])
++                                     "cat tests/test_a.py", "npm run test:e2e:setup", "echo test",
++                                     "npm run test:setup", "npm run build:test", "pnpm -r build",
++                                     "pnpm --filter test build", "pnpm --filter web add test",
++                                     "fastlane beta", "fastlane ios beta test:true", "fastlane testflight",
++                                     "fastlane upload_test_build", "fastlane --env test beta"])
+ def test_non_test_commands(command):
+     assert bp.detect_runner(command) == (None, None)
+ 
+@@ -135,6 +161,9 @@ def test_other_command_keeps_no_output():
+ def test_deploy_command_is_marked():
+     assert bp.parse_bash({"tool_input": {"command": "vercel deploy --prod"}}).get("deploy") is True
+     assert bp.parse_bash({"tool_input": {"command": "npm i -g vercel"}}).get("deploy") is None
++    assert bp.parse_bash({"tool_input": {"command": "fastlane ios beta"}}).get("deploy") is True
++    rec = bp.parse_bash({"tool_input": {"command": "fastlane ios test"}})
++    assert rec["kind"] == "test_run" and rec.get("deploy") is None
+ 
+ 
+ @pytest.mark.parametrize("raw,secret", [

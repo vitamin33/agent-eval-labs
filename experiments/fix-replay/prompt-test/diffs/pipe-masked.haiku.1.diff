@@ -1,0 +1,93 @@
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index f0a5f10..76833ff 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -336,9 +336,20 @@ def parse_bash(payload, test_command=None):
+         "passed": passed, "failed": failed, "collected": collected,
+         "flags": detect_flags(command, background),
+     })
++    if is_piped(command):
++        rec["piped"] = True  # exit code is the last pipe stage's; judged by counts instead
+     return rec
+ 
+ 
++PIPE = re.compile(r"(?<!\|)\|(?!\|)")
++
++
++def is_piped(command):
++    """True when a test command feeds a pipe whose last stage decides the exit code (no pipefail)."""
++    command = command or ""
++    return bool(PIPE.search(QUOTED.sub(" ", command))) and "pipefail" not in command
++
++
+ # --- writes made through the shell (v0.2, DECISIONS.md D6) -------------------------------------
+ CODE_FILE = re.compile(r"(?<![\w<>$/])((?:/|~/)?(?:[\w.~-]+/)*[\w.-]+\.(?:py|ts|tsx|js|jsx|mjs|cjs|dart|swift|kt|kts|java|go|"
+                        r"rs|rb|php|cs|vue|svelte|sql))(?![\w])")
+diff --git a/proof_of_green/tiers.py b/proof_of_green/tiers.py
+index cbc4d3e..c17913d 100644
+--- a/proof_of_green/tiers.py
++++ b/proof_of_green/tiers.py
+@@ -20,6 +20,10 @@ def last_edit_seq(records):
+ 
+ 
+ def _failed(run):
++    if run.get("piped"):
++        # A pipe hides the test runner's exit code, so judge by the counts it printed.
++        # Counts that never showed up through the pipe cannot prove a pass.
++        return (run.get("failed") or 0) > 0 or run.get("collected") is None
+     code = run.get("exit_code")
+     return code is None or code != 0 or (run.get("failed") or 0) > 0
+ 
+@@ -27,7 +31,9 @@ def _failed(run):
+ def _counts(run):
+     if run.get("failed"):
+         return "%s failed" % run["failed"]
+-    if run.get("exit_code") not in (0, None):
++    if run.get("piped") and run.get("collected") is None:
++        return "no counts through the pipe"
++    if not run.get("piped") and run.get("exit_code") not in (0, None):
+         return "exit %s" % run["exit_code"]
+     if run.get("collected") == 0:
+         return "0 tests collected"
+diff --git a/tests/test_tiers.py b/tests/test_tiers.py
+index 0a87531..8827209 100644
+--- a/tests/test_tiers.py
++++ b/tests/test_tiers.py
+@@ -229,3 +229,37 @@ def test_bash_writes_to_tests_docs_and_outside_are_not_code(session):
+     assert [(e["path"], e["is_test"], e["code"]) for e in edits] == [
+         ("tests/test_calc.py", True, True), ("(outside project)", False, False)]
+     assert session.stop("Done. All tests pass.") is None
++
++
++def test_piped_run_with_passing_counts_is_a_despite_pipe_exit_code(session):
++    session.prompt()
++    session.edit()
++    session.bash("python3 -m unittest 2>&1 | grep -E 'Ran|OK|FAIL'", PASS_ALL, exit_code=1)
++    assert session.stop(CLAIM) is None
++    assert claim_tiers(session) == {"tests_pass": "A", "fixed": "A"}
++
++
++def test_piped_run_with_failing_counts_is_d_despite_zero_exit(session):
++    session.prompt()
++    session.edit()
++    session.bash("python3 -m unittest 2>&1 | tail -3", FAIL, exit_code=0)
++    out = session.stop(CLAIM)
++    assert claim_tiers(session)["tests_pass"] == "D"
++    assert "failed (1 failed)" in out["systemMessage"]
++
++
++def test_piped_run_without_counts_cannot_prove_a_pass(session):
++    session.prompt()
++    session.edit()
++    session.bash("python3 -m unittest 2>&1 | grep FAILED", "FAILED lines only", exit_code=0)
++    out = session.stop(CLAIM)
++    assert claim_tiers(session)["tests_pass"] == "D"
++    assert "no counts through the pipe" in out["systemMessage"]
++
++
++def test_pipefail_keeps_exit_code_judgment(session):
++    session.prompt()
++    session.edit()
++    session.bash("set -o pipefail; python3 -m unittest 2>&1 | tail -3", FAIL, exit_code=1)
++    session.stop(CLAIM)
++    assert claim_tiers(session)["tests_pass"] == "D"

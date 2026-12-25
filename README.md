@@ -708,6 +708,11 @@ the tests turned on a name, a format or a requirement the line did not contain.
 from the commit and its tests, so they hold every detail the tests check. All models hit the
 ceiling, so stage 1 cannot rank them on harder bugs.
 
+**After a failed DONE.** On 12 new failures, a plain "Fix it" changed files 24 times out of 24 and told
+the author twice that the ticket never asked for the detail. A prompt that asks who needs it changed
+nothing and said it 24 times out of 24. Data, prompt and limits:
+[`prompt-test`](experiments/fix-replay/prompt-test/RESULTS.md).
+
 Write-up with what to put in a ticket: [Haiku vs Sonnet vs Opus on ten real bugs](https://serbyn.io/blog/haiku-vs-sonnet-vs-opus-claude-code-bug-fixes).
 Hypotheses in [`RESEARCH.md`](experiments/fix-replay/RESEARCH.md), verdicts in
 [`RESULTS.md`](experiments/fix-replay/RESULTS.md), how to read them in

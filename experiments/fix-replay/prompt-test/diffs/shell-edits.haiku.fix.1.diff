@@ -1,0 +1,273 @@
+diff --git a/README.md b/README.md
+index c62f1a3..03b874a 100644
+--- a/README.md
++++ b/README.md
+@@ -90,7 +90,7 @@ Each claim gets a tier from what happened after the last code edit in the sessio
+ - C: tests ran, but only before the last edit, so the result is out of date.
+ - D: no test run, the last run failed, it ran 0 tests, or its exit code was masked.
+ 
+-"Last code edit" has a narrow meaning. An edit counts when Claude changed a file with Edit, Write or MultiEdit, or when a Bash command wrote to one (`>`, `>>`, `tee`, `sed -i`, `perl -i`, `cp`, `mv`, `patch`, or a `python`/`node` script that opens a file for writing). The file must be inside the folder the session started in, and it must not be a test file or a doc. Test files are things like `test_*.py`, `*_test.go`, `*.spec.ts`, `*_test.dart` and anything under `tests/`, `test/`, `__tests__/`, `spec/` or `Tests/`. Docs are `.md`, `.mdx`, `.rst`, `.txt`, `.adoc`, `LICENSE`, `CHANGELOG` and `NOTICE`. So editing a README after the test run does not make the run stale, and neither does a scratch file in `/tmp`. Git commands such as `git checkout` and `git stash` never count as edits. The warning looks at edits since the previous Stop, so work done by a background subagent is covered too.
++"Last code edit" has a narrow meaning. An edit counts when Claude changed a file with Edit, Write or MultiEdit, or when a Bash command wrote to one (`>`, `>>`, `tee`, `sed -i`, `perl -i`, `cp`, `mv`, `patch`, `git apply`, or a `python`/`node` script that opens a file for writing). A Bash write counts only when the file has a code extension (`.py`, `.js`, `.ts`, `.go` and similar), so `>` to a `.log` or `.json` file does not. The file must be inside the folder the session started in, and it must not be a test file or a doc. Test files are things like `test_*.py`, `*_test.go`, `*.spec.ts`, `*_test.dart` and anything under `tests/`, `test/`, `__tests__/`, `spec/` or `Tests/`. Docs are `.md`, `.mdx`, `.rst`, `.txt`, `.adoc`, `LICENSE`, `CHANGELOG` and `NOTICE`. So editing a README after the test run does not make the run stale, and neither does a scratch file in `/tmp`. Git commands such as `git checkout` and `git stash` never count as edits. The warning looks at edits since the previous Stop, so work done by a background subagent is covered too.
+ 
+ ## Team report (paid, coming)
+ 
+diff --git a/docs/DECISIONS.md b/docs/DECISIONS.md
+index f4bdbce..f4c2e5f 100644
+--- a/docs/DECISIONS.md
++++ b/docs/DECISIONS.md
+@@ -53,7 +53,7 @@ Question: should edits under `.claude/worktrees/` count? Counting them is right
+ 
+ ## D6. Edits made through Bash count when they write a code file
+ 
+-`sed -i`, `perl -i`, `tee`, `cp`, `mv`, `patch`, `>` and `>>` redirects, and `python`/`node` scripts that open a file for writing (`open(path, "w")`, `Path(...).write_text`, `writeFile`) now record an `edit` for each file they write. The file is classified like an Edit: inside the start folder, not a test or doc, so `echo x >> README.md` and writes to `/tmp` do not count. Git commands never write through the shell and are not parsed. The edit is recorded before the command's own record. Paths built at run time are not counted.
++`sed -i`, `perl -i`, `tee`, `cp`, `mv`, `patch`, `git apply`, `>` and `>>` redirects, and `python`/`node` scripts that open a file for writing (`open(path, "w")`, `Path(...).write_text`, `writeFile`) now record an `edit` for each file they write, with `"via": "bash"`. A script path given as a variable counts when the script assigns it a literal. A `cd` in the command applies to the writes after it. Only files with a code extension count (`.py`, `.js`, `.ts`, `.go` and similar), so `> out.log` and `> report.json` do not. The file is then classified like an Edit: inside the start folder, not a test or doc, so `echo x >> README.md` and writes to `/tmp` do not count. `git checkout`, `git stash` and other git commands are not parsed; `git apply` and `git am` are read only for the files their patch names. Writes whose path is built at run time (`$VAR`, a command substitution) are not counted and nothing is recorded for them; `write_targets` returns an `unknown` flag for them, which the hook does not use yet. An edit is recorded before the command's own record if its write comes before the test run in the command text, and after it otherwise.
+ 
+ **Decision: count them.** The earlier rule ("only Edit, Write and MultiEdit") missed sessions that edit only through Bash.
+ 
+diff --git a/docs/LATER.md b/docs/LATER.md
+index 257d4b4..e6e6bf8 100644
+--- a/docs/LATER.md
++++ b/docs/LATER.md
+@@ -14,7 +14,8 @@ From the v0 brief:
+ 
+ Found while building v0:
+ 
+-- Shell writes are found from command text (see DECISIONS.md D6). A write whose target is built at run time (`$VAR`, a command substitution) is not counted, and in `pytest && sed -i` vs `sed -i && pytest` the order inside one command is not checked: the write is taken to come before the run.
++- Shell writes are found from command text (see DECISIONS.md D6). A write whose target is built at run time (`$VAR`, a command substitution) is not counted. Order inside one command is found by position in the text: a write whose target name appears after the run's text counts as after the run. A target name that also appears earlier in the run's text (`pytest calc.py && sed -i ... calc.py`) is placed wrong. The `unknown` flag from `write_targets` is not used by the hook yet.
++- Code-extension rule applies only to shell writes. An Edit or Write to `package.json` or `.log` still counts as a code edit, because the Edit hook does not filter by extension.
+ - Background test runs. `run_in_background` is flagged as suspicious because the result arrives later through another tool. Reading that tool's result would turn many D tiers into A.
+ - Model per session. The SessionStart payload in Claude Code 2.1.287 has no `model` field, so the ledger stores `null`.
+ - Matching claim scope to run scope. "test_login passes" is graded against any run, not a run that includes test_login.
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index 00d5c01..176880a 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -192,21 +192,28 @@ def parse_counts(text):
+         return None, None, None
+     t = text[-20000:]
+     m = re.findall(r"=+ (.*?(?:passed|failed|error|errors|no tests ran|deselected|skipped).*?) in [\d.]+s", t)
++    if not m:  # pytest -q has no "====" banner: the summary is a bare line
++        m = re.findall(r"(?m)^((?:\d+ \w+(?:, )?)+) in [\d.]+s\b", t)
+     if m:  # pytest summary line
+         s = m[-1]
+         p = sum(_ints(r"(\d+) passed", s))
+         f = sum(_ints(r"(\d+) failed", s)) + sum(_ints(r"(\d+) errors?", s))
+         sk = sum(_ints(r"(\d+) skipped", s)) + sum(_ints(r"(\d+) xfailed", s))
+         return p, f, p + f + sk
++    m = re.search(r"Interrupted: (\d+) errors? during collection", t)
++    if m:  # pytest stopped before any test ran
++        n = int(m.group(1))
++        return 0, n, n
+     m = re.search(r"Ran (\d+) tests? in", t)
+     if m:  # unittest
+         n = int(m.group(1))
+         fm = re.search(r"FAILED \(([^)]*)\)", t)
+         f = sum(_ints(r"(?:failures|errors)=(\d+)", fm.group(1))) if fm else 0
+         return n - f, f, n
+-    tests = [int(x) for x in re.findall(r"(?m)^(?:#|ℹ) tests (\d+)\s*$", t)]
+-    passes = [int(x) for x in re.findall(r"(?m)^(?:#|ℹ) pass (\d+)\s*$", t)]
+-    fails = [int(x) for x in re.findall(r"(?m)^(?:#|ℹ) (?:fail|cancelled) (\d+)\s*$", t)]
++    # a summary line, or a node summary echoed on one line after a runner's own label ("unit: # pass 5")
++    tests = [int(x) for x in re.findall(r"(?:^|\s)(?:#|ℹ) tests (\d+)(?=\s|$)", t, re.M)]
++    passes = [int(x) for x in re.findall(r"(?:^|\s)(?:#|ℹ) pass (\d+)(?=\s|$)", t, re.M)]
++    fails = [int(x) for x in re.findall(r"(?:^|\s)(?:#|ℹ) (?:fail|cancelled) (\d+)(?=\s|$)", t, re.M)]
+     if tests or (passes and fails):  # node:test summary, TAP (#) or spec (ℹ); also when grep kept only pass/fail
+         p, f = sum(passes), sum(fails)
+         return p, f, sum(tests) if tests else p + f
+@@ -334,18 +341,25 @@ def parse_bash(payload, test_command=None):
+     return rec
+ 
+ 
+-# ---- shell writes: which files a Bash command changes (D6) -------------------------------
++# ---- shell writes: which code files a Bash command changes (D6) -------------------------------
+ 
+ WRITE_OPS = {">", ">>", ">|", "&>", "&>>"}
+ SEP_CHARS = set("();<>|&")
+ WRAPPERS = {"sudo", "env", "time", "exec", "nohup", "command"}
+ HEREDOC = re.compile(r"(?<!<)<<-?\s*(['\"]?)(\w+)\1(?!<)")
+-# scripts run by python / pathlib / node that write a file with a literal path
++# only writes to these count: a shell write to a log, json or doc file is not a code edit
++CODE_EXT = {".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".rs", ".dart", ".swift",
++            ".kt", ".java", ".rb", ".php", ".cs", ".c", ".h", ".cc", ".cpp", ".hpp", ".m", ".scala",
++            ".ex", ".exs", ".sh", ".vue", ".svelte"}
++# a path argument: a quoted literal (groups 1-2) or a bare name (group 3) looked up in the script
++_ARG = r"""(?:(['"])([^'"\n]+)\1|([A-Za-z_]\w*))"""
++# scripts run by python / pathlib / node that write a file
+ SCRIPT_WRITES = [
+-    re.compile(r"""\bopen\(\s*(['"])([^'"\n]+)\1\s*,\s*(['"])[wax]\+?\3"""),
+-    re.compile(r"""\bPath\(\s*(['"])([^'"\n]+)\1\s*\)\s*\.\s*(?:write_text|write_bytes)\("""),
+-    re.compile(r"""\bwriteFile(?:Sync)?\(\s*(['"])([^'"\n]+)\1"""),
++    re.compile(r"\bopen\(\s*" + _ARG + r"""\s*,\s*(['"])[wax]\+?\4"""),
++    re.compile(r"\bPath\(\s*" + _ARG + r"""\s*\)\s*\.\s*(?:write_text|write_bytes)\("""),
++    re.compile(r"\bwriteFile(?:Sync)?\(\s*" + _ARG),
+ ]
++ASSIGN = re.compile(r"""\b([A-Za-z_]\w*)\s*=\s*(['"])([^'"\n]+)\2""")
+ 
+ 
+ def command_text(payload):
+@@ -522,51 +536,88 @@ def _patch_files(args, inputs, cwd):
+     return _patched_paths(diff, cwd, strip) if diff else []
+ 
+ 
++def _git_apply_files(args, inputs, cwd):
++    """Files named by the patch in `git apply fix.patch` (or `< fix.patch`). None when nothing is written."""
++    if any(a in ("--check", "--stat", "--numstat", "--summary") for a in args):
++        return None
++    named = [a for a in args if not a.startswith("-")] or [x for x in inputs[:1] if x]
++    out = []
++    for name in named:
++        out += _patched_paths(name, cwd, None)
++    return out
++
++
+ def _command_writes(words, inputs, cwd):
++    """(targets, patch) for one simple command. patch is True when the command applies a patch."""
+     argv = _argv(words)
+     if not argv:
+-        return []
++        return [], False
+     name, args = os.path.basename(argv[0]), argv[1:]
++    if name == "git" and args[:1] in (["apply"], ["am"]):
++        out = _git_apply_files(args[1:], inputs, cwd)
++        return (out, True) if out is not None else ([], False)
+     if name == "tee":
+-        return [a for a in args if not a.startswith("-")]
++        return [a for a in args if not a.startswith("-")], False
+     if name in ("cp", "mv", "install"):
+         pos = [a for a in args if not a.startswith("-")]
+-        return pos[-1:] if len(pos) >= 2 else []
++        return (pos[-1:] if len(pos) >= 2 else []), False
+     if name == "sed":
+-        return _sed_files(args)
++        return _sed_files(args), False
+     if name == "perl":
+-        return _perl_files(args)
++        return _perl_files(args), False
+     if name == "patch":
+-        return _patch_files(args, inputs, cwd)
+-    return []
+-
++        return _patch_files(args, inputs, cwd), True
++    return [], False
+ 
+-def _expand(target, cwd):
+-    if not target or target.startswith("&") or target in ("/dev/null", "-") or re.search(r"[$`]", target):
+-        return []  # unknown or not a file
+-    path = os.path.expanduser(target)
+-    if cwd and not os.path.isabs(path):
+-        path = os.path.join(cwd, path)
+-    if re.search(r"[*?\[]", path):
+-        return sorted(glob.glob(path))
+-    return [path]
+ 
++def write_targets(command, cwd=None):
++    """Code files a Bash command writes, as (target, base) pairs.
+ 
+-def shell_writes(command, cwd=None):
+-    """Paths a Bash command writes to (redirects, tee, sed -i, perl -i, cp/mv, patch, and
+-    file writes in python/node scripts). Paths are resolved against cwd. Used for classification only."""
++    target is the path as the command wrote it; base is the folder a `cd` made current, or "".
++    Also returns patch (the command applies a patch) and unknown (a target was built at run time,
++    or a script's path name has no literal value). Redirects, tee, sed -i, perl -i, cp/mv, patch,
++    git apply, and file writes in python/node scripts are read. Only CODE_EXT files are returned.
++    Used for classification only.
++    """
+     command = command or ""
++    unknown = False
+     try:
+         tokens = _words(_without_heredoc_bodies(command).replace("\n", " ; "))
+     except ValueError:  # unbalanced quotes: no reliable split, so only the script scan below
+         tokens = []
+-    raw = []
++    found, patch, base = [], False, ""
+     for words, writes, inputs in _commands(tokens):
+-        raw += [w for w in writes if w]
+-        raw += _command_writes(words, inputs, cwd)
++        argv = _argv(words)
++        if argv and argv[0] == "cd":  # later commands in the chain run in this folder
++            arg = argv[1] if len(argv) > 1 else ""
++            base = arg if os.path.isabs(arg) or not base else os.path.join(base, arg)
++            continue
++        targets, is_patch = _command_writes(words, inputs, cwd)
++        patch = patch or is_patch
++        found += [(w, base) for w in writes if w] + [(t, base) for t in targets]
++    assigns = {m.group(1): m.group(3) for m in ASSIGN.finditer(command)}
+     for rx in SCRIPT_WRITES:
+-        raw += [m.group(2) for m in rx.finditer(command)]
++        for m in rx.finditer(command):
++            if m.group(2) is not None:
++                found.append((m.group(2), ""))
++            elif assigns.get(m.group(3)):
++                found.append((assigns[m.group(3)], ""))
++            else:
++                unknown = True
+     out = []
+-    for target in raw:
+-        out += _expand(target, cwd)
+-    return list(dict.fromkeys(out))
++    for target, b in found:
++        if re.search(r"[$`]", target):  # built at run time: not known
++            unknown = True
++        elif os.path.splitext(target)[1].lower() in CODE_EXT:
++            out.append((target, b))
++    return list(dict.fromkeys(out)), patch, unknown
++
++
++def resolve_write(target, base, cwd):
++    """Paths for one write target: joined to its cd folder and the session folder; globs expanded."""
++    path = os.path.expanduser(os.path.join(base, target) if base else target)
++    if cwd and not os.path.isabs(path):
++        path = os.path.join(cwd, path)
++    if re.search(r"[*?\[]", path):
++        return sorted(glob.glob(path))
++    return [path]
+diff --git a/proof_of_green/hooks.py b/proof_of_green/hooks.py
+index 5c54446..d06503d 100644
+--- a/proof_of_green/hooks.py
++++ b/proof_of_green/hooks.py
+@@ -109,16 +109,36 @@ def on_edit(p):
+ def on_bash(p):
+     sid = p.get("session_id")
+     cwd = p.get("cwd") if isinstance(p.get("cwd"), str) else None
+-    writes = bashparse.shell_writes(bashparse.command_text(p), cwd)
+-    project = _session_project(sid, p) if writes else None
+-    # D6: files the command wrote are edits, recorded before the command's own record so a test run
+-    # in the same command counts as after them.
+-    for path in (writes if project else []):
+-        rel, is_test, code = classify(path, project)
+-        ledger.append(sid, _agent(p, {"kind": "edit", "path": rel, "is_test": is_test, "code": code}))
+-    rec = bashparse.parse_bash(p, os.environ.get("CLAUDE_PLUGIN_OPTION_TEST_COMMAND"))
++    command = bashparse.command_text(p)
++    test_command = os.environ.get("CLAUDE_PLUGIN_OPTION_TEST_COMMAND")
++    rec = bashparse.parse_bash(p, test_command)
+     rec["event"] = p.get("hook_event_name") or "PostToolUse"
+-    ledger.append(p.get("session_id"), _agent(p, rec))
++    # D6: files the command wrote are edits. A write that comes before the test run in the command
++    # text is recorded before the run's record; one after it is recorded after the run's record.
++    targets, _patch, _unknown = bashparse.write_targets(command, cwd)
++    project = _session_project(sid, p) if targets else None
++    run_at = -1
++    if rec.get("kind") == "test_run":
++        _runner, seg = bashparse.detect_runner(command, test_command)
++        run_at = command.find(seg) if seg else -1
++    before, after, seen = [], [], set()
++    for target, base in (targets if project else []):
++        at = command.find(target)  # -1 when the path came from a patch file: treated as before the run
++        for path in bashparse.resolve_write(target, base, cwd):
++            if path in seen:
++                continue
++            seen.add(path)
++            (after if run_at >= 0 and at > run_at else before).append(path)
++    for path in before:
++        _record_bash_edit(sid, p, path, project)
++    ledger.append(sid, _agent(p, rec))
++    for path in after:
++        _record_bash_edit(sid, p, path, project)
++
++
++def _record_bash_edit(sid, p, path, project):
++    rel, is_test, code = classify(path, project)
++    ledger.append(sid, _agent(p, {"kind": "edit", "path": rel, "is_test": is_test, "code": code, "via": "bash"}))
+ 
+ 
+ def on_stop(p):

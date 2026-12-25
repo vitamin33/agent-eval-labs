@@ -1,0 +1,326 @@
+diff --git a/.claude-plugin/plugin.json b/.claude-plugin/plugin.json
+index eca367c..aa34820 100644
+--- a/.claude-plugin/plugin.json
++++ b/.claude-plugin/plugin.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "proof-of-green",
+-  "version": "0.1.2",
++  "version": "0.1.3",
+   "description": "Flags when Claude says tests pass, done or fixed but never ran the tests after its last edit. Local, no blocking.",
+   "author": {"name": "Vitalii Serbyn"},
+   "homepage": "https://github.com/vitamin33/proof-of-green",
+diff --git a/README.md b/README.md
+index 50df50e..659c4dd 100644
+--- a/README.md
++++ b/README.md
+@@ -63,10 +63,12 @@ Restart Claude Code after changing it. Hooks read the value when the session sta
+ ## Reading /proof-of-green:report
+ 
+ ```
+-/proof-of-green:report          the latest session
++/proof-of-green:report          the current session
+ /proof-of-green:report --all    every session recorded
+ ```
+ 
++If the current session is not recorded, for example because it started before the plugin was installed, the report says so and does not show another session's numbers. Restart Claude Code to start recording.
++
+ Example output:
+ 
+ ```
+@@ -107,7 +109,9 @@ Everything is stored in the plugin's own data folder, one JSONL file per session
+ 
+ The files hold parsed facts only. The project is stored only as a short hash of its folder path. Edited files are stored relative to the project. A file outside it is stored as `(outside project)`. In recorded commands, paths inside the project become relative and any other path becomes `<path>`. `/proof-of-green:report --all` names projects by that hash.
+ 
+-`/proof-of-green:report` prints the data folder on its last line. To delete everything, delete that folder. Uninstalling the plugin also removes it, unless you pass `--keep-data`.
++Claude Code can keep more than one data folder: sessions started by the desktop app write to `proof-of-green-inline`. The report reads all of them and counts a session split across folders once.
++
++`/proof-of-green:report` prints the data folders on its last line. To delete everything, delete those folders. Uninstalling the plugin also removes it, unless you pass `--keep-data`.
+ 
+ ## License
+ 
+diff --git a/commands/report.md b/commands/report.md
+index 4259998..886d9e1 100644
+--- a/commands/report.md
++++ b/commands/report.md
+@@ -7,7 +7,7 @@ allowed-tools: Bash(python3:*)
+ Run this command with the Bash tool, passing through the arguments `$ARGUMENTS` (empty or `--all`):
+ 
+ ```
+-python3 "${CLAUDE_PLUGIN_ROOT}/scripts/report.py" $ARGUMENTS
++python3 "${CLAUDE_PLUGIN_ROOT}/scripts/report.py" --session "${CLAUDE_SESSION_ID}" $ARGUMENTS
+ ```
+ 
+ Show its output verbatim inside a code block. Do not summarize, interpret or add commentary.
+diff --git a/docs/LOCAL_CHECKLIST.md b/docs/LOCAL_CHECKLIST.md
+index e3e47b4..36572e8 100644
+--- a/docs/LOCAL_CHECKLIST.md
++++ b/docs/LOCAL_CHECKLIST.md
+@@ -133,7 +133,7 @@ Pass: `no errors`. The report's `unparsed test runs` count is small next to the
+ 
+ ## 11. Two data folders (found 2026-10-06)
+ 
+-Sessions launched by the Claude desktop app load the plugin as `inline` and write to `proof-of-green-inline`. Terminal `claude` and `claude agents` sessions write to `proof-of-green-proof-of-green`. When a session moves between the two (the desktop app restarted at 02:45 on 2026-10-06), its records are split across both folders, each with its own `seq`. Check and analyse both:
++Sessions launched by the Claude desktop app load the plugin as `inline` and write to `proof-of-green-inline`. Terminal `claude` and `claude agents` sessions write to `proof-of-green-proof-of-green`. When a session moves between the two (the desktop app restarted at 02:45 on 2026-10-06), its records are split across both folders, each with its own `seq`. Since 0.1.3 `report.py --all` without `--data` reads both and merges such sessions. To check each folder on its own:
+ 
+ ```bash
+ for d in ~/.claude/plugins/data/proof-of-green-proof-of-green ~/.claude/plugins/data/proof-of-green-inline; do echo "== $d"; cat $d/errors.log 2>/dev/null || echo "no errors"; python3 ~/src/proof-of-green/scripts/report.py --all --data $d | head -12; done
+diff --git a/proof_of_green/__init__.py b/proof_of_green/__init__.py
+index 37292f4..2e8d12f 100644
+--- a/proof_of_green/__init__.py
++++ b/proof_of_green/__init__.py
+@@ -1,2 +1,2 @@
+ """proof-of-green: catch completion claims your own session does not support."""
+-__version__ = "0.1.0"
++__version__ = "0.1.3"
+diff --git a/proof_of_green/ledger.py b/proof_of_green/ledger.py
+index 83a90eb..9d96b91 100644
+--- a/proof_of_green/ledger.py
++++ b/proof_of_green/ledger.py
+@@ -36,12 +36,16 @@ def sessions_dir(base=None):
+     return os.path.join(base, "sessions") if base else None
+ 
+ 
++def session_name(session_id):
++    """File name (without .jsonl) a session is stored under."""
++    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(session_id))[:128]
++
++
+ def session_path(session_id, base=None):
+     sdir = sessions_dir(base)
+     if not sdir or not session_id:
+         return None
+-    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(session_id))[:128]
+-    return os.path.join(sdir, safe + ".jsonl")
++    return os.path.join(sdir, session_name(session_id) + ".jsonl")
+ 
+ 
+ def _parse(lines):
+diff --git a/proof_of_green/report.py b/proof_of_green/report.py
+index 7833bcd..cd2897f 100644
+--- a/proof_of_green/report.py
++++ b/proof_of_green/report.py
+@@ -1,4 +1,5 @@
+ """Plain-text summary of the ledger for /proof-of-green:report."""
++import fnmatch
+ import glob
+ import os
+ from collections import Counter
+@@ -6,19 +7,60 @@ from collections import Counter
+ from . import bashparse, ledger, tiers
+ 
+ 
+-def find_data_dir(explicit=None):
+-    if explicit and not explicit.startswith("${"):
+-        return explicit
+-    if ledger.data_dir():
+-        return ledger.data_dir()
+-    # The command's Bash call may not inherit CLAUDE_PLUGIN_DATA; look where Claude Code keeps it.
+-    candidates = glob.glob(os.path.expanduser("~/.claude/plugins/data/proof-of-green*"))
+-    return max(candidates, key=_newest, default=None)
++DATA_GLOB = "proof-of-green*"
+ 
+ 
+-def _newest(path):
+-    files = glob.glob(os.path.join(path, "sessions", "*.jsonl"))
+-    return max([os.path.getmtime(f) for f in files] + [0])
++def _given(value):
++    """A usable argument value, or None when it is empty or an unsubstituted ${VARIABLE}."""
++    return value if value and not value.startswith("${") else None
++
++
++def find_data_dirs(explicit=None):
++    """Every data folder to read. Claude Code keeps one per way of loading the plugin (marketplace
++    install, desktop app "inline"), so one user can have several. An explicit folder is read alone."""
++    if _given(explicit):
++        return [explicit]
++    own = ledger.data_dir()
++    if own:
++        own = os.path.normpath(own)
++        parent, name = os.path.split(own)
++        if not fnmatch.fnmatch(name, DATA_GLOB):
++            return [own]
++        found = [own]
++    else:
++        # The command's Bash call may not inherit CLAUDE_PLUGIN_DATA; look where Claude Code keeps it.
++        parent, found = os.path.expanduser("~/.claude/plugins/data"), []
++    found += sorted(d for d in glob.glob(os.path.join(glob.escape(parent), DATA_GLOB)) if os.path.isdir(d))
++    return list({os.path.realpath(d): d for d in reversed(found)}.values())[::-1]
++
++
++def find_sessions(dirs):
++    """{session name: [ledger files]}, oldest activity first. A session can have a file in several folders."""
++    files = {}
++    for base in dirs:
++        for f in glob.glob(os.path.join(glob.escape(base), "sessions", "*.jsonl")):
++            files.setdefault(os.path.basename(f)[:-6], []).append(f)
++    return dict(sorted(files.items(), key=lambda kv: max(os.path.getmtime(f) for f in kv[1])))
++
++
++def read_session(files):
++    """Records of one session. Each folder numbers seq and turn on its own, so when a session is
++    split across folders its records are merged by time and renumbered."""
++    parts = [ledger.read(f) for f in files]
++    if len(parts) == 1:
++        return parts[0]
++    timed = []
++    for part in parts:
++        ts = 0
++        for rec in part:
++            ts = max(ts, rec.get("ts") or 0)  # never reorder records within one file
++            timed.append((ts, rec))
++    timed.sort(key=lambda pair: pair[0])
++    out, turn = [], 0
++    for seq, (_, rec) in enumerate(timed, 1):
++        turn += rec.get("kind") == "turn"
++        out.append(dict(rec, seq=seq, turn=turn))
++    return out
+ 
+ 
+ def project_of(records):
+@@ -98,24 +140,47 @@ def render(s, label):
+     return "\n".join(lines)
+ 
+ 
++def _option(argv, name):
++    if name in argv and argv.index(name) + 1 < len(argv):
++        value = argv[argv.index(name) + 1]
++        return None if value.startswith("--") else _given(value)
++    return None
++
++
+ def main(argv):
+-    data = None
+-    if "--data" in argv and argv.index("--data") + 1 < len(argv):
+-        data = argv[argv.index("--data") + 1]
+-    base = find_data_dir(data)
+-    files = sorted(glob.glob(os.path.join(base, "sessions", "*.jsonl")), key=os.path.getmtime) if base else []
+-    if not files:
+-        print("proof-of-green: no sessions recorded yet. Data folder: %s" % (base or "~/.claude/plugins/data/proof-of-green-*"))
++    show_all = "--all" in argv
++    dirs = find_data_dirs(_option(argv, "--data"))
++    found = find_sessions(dirs)
++    where = ", ".join(ledger.home_to_tilde(d) for d in dirs) or "~/.claude/plugins/data/" + DATA_GLOB
++
++    # The command passes the id; Claude Code also sets it for Bash calls. Without it, use the latest session.
++    current = _option(argv, "--session") or os.environ.get("CLAUDE_CODE_SESSION_ID")
++    name = ledger.session_name(current) if current else None
++    unrecorded = bool(name) and not (name in found and read_session(found[name]))
++    if unrecorded:
++        print("proof-of-green: this session (%s) is not recorded. Its hooks are not running, usually because the "
++              "session started before the plugin was installed or enabled. Restart Claude Code to record it."
++              % name[:8])
++    if not found:
++        print("proof-of-green: no sessions recorded yet. Data folder: %s" % where)
++        return 0
++    if unrecorded and not show_all:
++        print("Sessions recorded: %d. Use --all to see them." % len(found))
++        print("data: %s" % where)
+         return 0
+-    if "--all" not in argv:
+-        files = files[-1:]
+-    sessions = [(os.path.basename(f)[:-6], ledger.read(f)) for f in files]
++    if unrecorded:
++        print("")
++
++    if not show_all:
++        name = name or list(found)[-1]
++        found = {name: found[name]}
++    sessions = [(n, read_session(files)) for n, files in found.items()]
+     summary = summarize(sessions)
+-    if len(files) > 1:
+-        label = "%d sessions in %d projects (%s)" % (len(files), len(summary["projects"]), ", ".join(
++    if len(sessions) > 1:
++        label = "%d sessions in %d projects (%s)" % (len(sessions), len(summary["projects"]), ", ".join(
+             "%s ×%d" % kv for kv in summary["projects"].most_common()))
+     else:
+         label = "session %s, project %s" % (sessions[0][0][:8], project_of(sessions[0][1]))
+     print(render(summary, label))
+-    print("data: %s" % ledger.home_to_tilde(base))
++    print("data: %s" % where)
+     return 0
+diff --git a/scripts/report.py b/scripts/report.py
+index ddde28e..52060da 100644
+--- a/scripts/report.py
++++ b/scripts/report.py
+@@ -1,4 +1,4 @@
+-"""Print the proof-of-green report. Usage: report.py [--all] [--data DIR]"""
++"""Print the proof-of-green report. Usage: report.py [--all] [--session ID] [--data DIR]"""
+ import os
+ import sys
+ 
+diff --git a/tests/conftest.py b/tests/conftest.py
+index b16d874..64327d3 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -24,6 +24,7 @@ def data(tmp_path, monkeypatch):
+     monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(tmp_path / "data"))
+     monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_MODE", "warn")  # most tests check warn behaviour; default is observe
+     monkeypatch.delenv("CLAUDE_PLUGIN_OPTION_TEST_COMMAND", raising=False)
++    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)  # set when the tests run inside Claude Code
+     return tmp_path / "data"
+ 
+ 
+diff --git a/tests/test_report.py b/tests/test_report.py
+index d9ca94c..60073eb 100644
+--- a/tests/test_report.py
++++ b/tests/test_report.py
+@@ -76,3 +76,58 @@ def test_unparsed_none(data, capsys):
+     _scripted("dddd4444")
+     report.main(["--data", str(data)])
+     assert "unparsed test runs         0 (none)" in capsys.readouterr().out
++
++
++def test_report_shows_current_session_not_latest(data, capsys, monkeypatch):
++    _scripted("aaaa1111")
++    _scripted("bbbb2222")
++    os.utime(data / "sessions" / "aaaa1111.jsonl", (1, 1))
++    report.main(["--session", "aaaa1111", "--data", str(data)])
++    assert "report — session aaaa1111" in capsys.readouterr().out
++    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "aaaa1111")
++    for unset in ("", "${CLAUDE_SESSION_ID}"):
++        report.main(["--session", unset])
++        assert "report — session aaaa1111" in capsys.readouterr().out
++    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
++    report.main([])
++    assert "report — session bbbb2222" in capsys.readouterr().out
++
++
++def test_report_flags_unrecorded_session(data, capsys):
++    _scripted("aaaa1111")
++    report.main(["--session", "ffff9999"])
++    out = capsys.readouterr().out
++    assert "this session (ffff9999) is not recorded" in out
++    assert "aaaa1111" not in out and "claims by type" not in out
++    report.main(["--session", "ffff9999", "--all"])
++    out = capsys.readouterr().out
++    assert "this session (ffff9999) is not recorded" in out and "claims by type" in out
++    report.main(["--session", "aaaa1111", "--all"])
++    assert "not recorded" not in capsys.readouterr().out
++
++
++def test_report_reads_all_data_folders(data, tmp_path, capsys, monkeypatch):
++    base = tmp_path / ".claude" / "plugins" / "data"
++    market, inline = str(base / "proof-of-green-proof-of-green"), str(base / "proof-of-green-inline")
++    monkeypatch.setenv("HOME", str(tmp_path))
++    monkeypatch.setenv("CLAUDE_PLUGIN_DATA", market)
++    _scripted("aaaa1111")
++    _scripted("split000")
++    monkeypatch.setenv("CLAUDE_PLUGIN_DATA", inline)
++    _scripted("split000")
++    _scripted("bbbb2222")
++
++    for env in (inline, None):
++        if env is None:
++            monkeypatch.delenv("CLAUDE_PLUGIN_DATA")
++        report.main(["--all"])
++        out = capsys.readouterr().out
++        assert "report — 3 sessions" in out and "turns with code edits      8 of 12" in out
++        last = out.splitlines()[-1]
++        assert last.startswith("data: ~/.claude/") and "-inline" in last and "-proof-of-green" in last
++        report.main(["--session", "split000"])
++        out = capsys.readouterr().out
++        assert "turns with code edits      4 of 6" in out and "turn 4  fixed  tier C" in out
++
++    report.main(["--all", "--data", market])
++    assert "report — 2 sessions" in capsys.readouterr().out

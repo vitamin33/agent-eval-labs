@@ -1,0 +1,30 @@
+diff --git a/README.md b/README.md
+index 659c4dd..aa75569 100644
+--- a/README.md
++++ b/README.md
+@@ -67,7 +67,7 @@ Restart Claude Code after changing it. Hooks read the value when the session sta
+ /proof-of-green:report --all    every session recorded
+ ```
+ 
+-If the current session is not recorded, for example because it started before the plugin was installed, the report says so and does not show another session's numbers. Restart Claude Code to start recording.
++If the current session is not recorded, for example because it started before the plugin was installed, the report says so and does not show another session's numbers. To start recording it, exit Claude Code and run the `claude --resume <session id>` command the report prints.
+ 
+ Example output:
+ 
+diff --git a/proof_of_green/report.py b/proof_of_green/report.py
+index cd2897f..a119729 100644
+--- a/proof_of_green/report.py
++++ b/proof_of_green/report.py
+@@ -158,9 +158,9 @@ def main(argv):
+     name = ledger.session_name(current) if current else None
+     unrecorded = bool(name) and not (name in found and read_session(found[name]))
+     if unrecorded:
+-        print("proof-of-green: this session (%s) is not recorded. Its hooks are not running, usually because the "
+-              "session started before the plugin was installed or enabled. Restart Claude Code to record it."
+-              % name[:8])
++        print("proof-of-green: this session (%s) is not recorded: the ledger has no record of it. Its hooks are "
++              "not running, usually because the session started before the plugin was installed or enabled.\n"
++              "To record it from now on, exit Claude Code and run: claude --resume %s" % (name[:8], name))
+     if not found:
+         print("proof-of-green: no sessions recorded yet. Data folder: %s" % where)
+         return 0

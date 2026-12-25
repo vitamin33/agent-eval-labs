@@ -1,0 +1,182 @@
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index 4bb600c..ffa616d 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -310,7 +310,19 @@ def response_text(payload):
+     return resp, "\n".join(chunks)
+ 
+ 
++# The status header Codex can put above the output ("Exit code: 1 ... Output:", "Process exited with
++# code 1 ... Output:"), or a leading "Exit code 1" line. The same words further down are program output.
++STATUS_HEADER = re.compile(
++    r"\A(?:(?!Output:)[^\n]*\n){0,6}?(?:Process exited with code|Exit code:?) (\d+)[ \t]*\n(?:[^\n]*\n){0,4}?Output:|"
++    r"\AExit code:? (\d+)[ \t]*(?:\n|\Z)")
++
++
+ def exit_code(payload, resp, text):
++    """The exit code, or None when unknown. Codex sends `tool_response` as the bare output text, with
++    no exit code, and fires the same PostToolUse event whether the command passed or failed."""
++    if isinstance(payload.get("tool_response"), (str, list)) and payload.get("hook_event_name") != "PostToolUseFailure":
++        m = STATUS_HEADER.search(text or "")
++        return int(m.group(1) or m.group(2)) if m else None
+     if isinstance(resp, dict):
+         for key in ("exit_code", "exitCode", "returncode", "returnCode", "code"):
+             val = resp.get(key)
+@@ -336,6 +348,8 @@ def parse_bash(payload, test_command=None):
+     runner, seg = detect_runner(command, test_command)
+     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+     rec = {"command": redact(command, cwd), "exit_code": code}
++    if code is None and not background and isinstance(payload.get("tool_response"), (str, list)):
++        rec["exit_unknown"] = True  # not reported (Codex): judged by the counts, see tiers.py
+     if not runner:
+         rec["kind"] = "other"
+         if DEPLOY.search(command):
+diff --git a/proof_of_green/codex.py b/proof_of_green/codex.py
+index eb93e8d..dac85b5 100644
+--- a/proof_of_green/codex.py
++++ b/proof_of_green/codex.py
+@@ -151,6 +151,15 @@ def raw_text(output):
+     return output if isinstance(output, str) else ""
+ 
+ 
++def patch_of(value):
++    """The patch text of an apply_patch call. Codex hooks send it as {"command": patch}. Only for
++    apply_patch: in the shell tools `command` is a shell command."""
++    if isinstance(value, dict) and isinstance(value.get("command"), (str, list)):
++        cmd = value["command"]
++        return cmd if isinstance(cmd, str) else "\n".join(map(str, cmd))  # ["apply_patch", patch]
++    return text_of(value)
++
++
+ def text_of(value):
+     """The one string a tool input carries, whatever its wrapping."""
+     if isinstance(value, str):
+diff --git a/proof_of_green/hooks.py b/proof_of_green/hooks.py
+index a19c277..af4911f 100644
+--- a/proof_of_green/hooks.py
++++ b/proof_of_green/hooks.py
+@@ -213,14 +213,18 @@ def _debug_shape(p):
+ 
+ 
+ def on_codex_tool(p):
+-    """Codex tools (v0.2): exec_command / shell take `cmd` or `command`; apply_patch takes a patch;
++    """Codex tools (v0.2): exec_command / shell take `cmd` or `command`; apply_patch takes a patch
++    (in `command` or `input`);
+     write_stdin polls a command that was still running; in code mode one `exec` call runs
+     JavaScript that calls those tools."""
+     name = p.get("tool_name") or ""
+     tin, resp = p.get("tool_input"), p.get("tool_response")
+     _debug_shape(p)
+     text = codex.text_of(tin)
+-    if name == "apply_patch" or "*** Begin Patch" in text and name != "exec":
++    if name == "apply_patch":
++        _record_patch(p, codex.patch_of(tin))
++        return
++    if "*** Begin Patch" in text and name != "exec":
+         _record_patch(p, text)
+         return
+     if name == "exec":  # code mode
+diff --git a/proof_of_green/tiers.py b/proof_of_green/tiers.py
+index 1a5ef27..077fa12 100644
+--- a/proof_of_green/tiers.py
++++ b/proof_of_green/tiers.py
+@@ -20,9 +20,9 @@ def last_edit_seq(records):
+ 
+ 
+ def _failed(run):
+-    if run.get("exit_masked") or run.get("pending"):
+-        # piped without pipefail, or still running when the tool call returned (Codex):
+-        # the exit code is not the tests'; only the counts can say "failed"
++    if run.get("exit_masked") or run.get("pending") or run.get("exit_unknown"):
++        # piped without pipefail, still running when the tool call returned, or no exit code in the
++        # payload (both Codex): the exit code is not the tests'; only the counts can say "failed"
+         return (run.get("failed") or 0) > 0
+     code = run.get("exit_code")
+     return code is None or code != 0 or (run.get("failed") or 0) > 0
+@@ -35,6 +35,8 @@ def _counts(run):
+         return "exit %s" % run["exit_code"]
+     if run.get("collected") == 0:
+         return "0 tests collected"
++    if run.get("exit_unknown") and run.get("collected") is None:
++        return "result not visible"
+     return "passed"
+ 
+ 
+@@ -58,6 +60,8 @@ def evidence(records, claim_type):
+         return "D", "no %s in this session" % noun
+     last = after[-1]
+     if claim_type == "deployed":
++        if last.get("exit_unknown"):
++            return "B", "deploy result not visible: the agent reported no exit code"
+         return ("D", "last deploy command failed (%s)" % _counts(last)) if _failed(last) else ("A", "deployed after edit")
+     if last.get("flags"):
+         return "D", "last test run used %s" % ", ".join(last["flags"])
+@@ -70,6 +74,8 @@ def evidence(records, claim_type):
+         return "B", "test result not visible: the run was still going when its tool call returned"
+     if all(r.get("exit_masked") and r.get("collected") is None for r in good):
+         return "B", "test result not visible: exit code masked by a pipe (| tail, | grep) and no counts in the output"
++    if all(r.get("exit_unknown") and r.get("collected") is None for r in good):
++        return "B", "test result not visible: the agent reported no exit code and there are no counts in the output"
+     if any(r.get("scope") == "all" and (r.get("collected") or 0) > 0 for r in good):
+         return "A", "full test run passed after edit"
+     return "B", "only a partial test run after your edit"
+diff --git a/tests/test_codex.py b/tests/test_codex.py
+index 9fc1281..07f0224 100644
+--- a/tests/test_codex.py
++++ b/tests/test_codex.py
+@@ -1,6 +1,8 @@
+ """Codex hook payloads (v0.2): same envelope as Claude Code, different tools."""
+ import json
+ 
++import pytest
++
+ PASS4 = "4 passed in 0.10s"
+ PATCH = ("*** Begin Patch\n*** Update File: /repo/src/calc.py\n@@\n-a\n+b\n"
+          "*** Add File: /repo/tests/test_calc.py\n+x\n*** End Patch")
+@@ -147,3 +149,46 @@ def test_debug_shapes_record_structure_not_content(session, data):
+ def test_debug_shapes_off_by_default(session, data):
+     fire(session, "exec_command", {"cmd": "pytest -q"}, {"output": PASS4, "exit_code": 0})
+     assert not (data / "shapes.jsonl").exists()
++
++
++def codex_bash(session, command, output):
++    """Codex sends shell commands as Bash, with the bare output text and no exit code."""
++    return session.fire("PostToolUse:bash", {"hook_event_name": "PostToolUse", "tool_name": "Bash",
++                                             "tool_input": {"command": command}, "tool_response": output})
++
++
++def test_apply_patch_in_command_field(session):
++    session.prompt()
++    fire(session, "apply_patch", {"command": PATCH.replace("/repo/", "")}, "Success")
++    edits = [(r["path"], r["is_test"], r["code"]) for r in session.records() if r["kind"] == "edit"]
++    assert edits == [("src/calc.py", False, True), ("tests/test_calc.py", True, True)]
++
++
++def test_shell_command_holding_a_patch_is_still_a_command(session):
++    session.prompt()
++    fire(session, "shell", {"command": "cat <<'EOF'\n" + PATCH + "\nEOF\npytest -q"}, {"output": PASS4, "exit_code": 0})
++    assert kinds(session) == [("test_run", None, 4, 0)]
++
++
++@pytest.mark.parametrize("command,output,claim,tier", [
++    ("pytest -q", PASS4, "All tests pass.", "A"),
++    ("pytest -q", "exit code: 3 is handled\n" + PASS4, "All tests pass.", "A"),
++    ("pytest -q", "1 failed, 3 passed in 0.10s", "All tests pass.", "D"),
++    ("pytest -q", "no tests ran in 0.01s", "All tests pass.", "D"),
++    ("pytest -q", "", "All tests pass.", "B"),
++    ("pytest -q", "Exit code: 1\nWall time: 1 seconds\nOutput:\nboom", "All tests pass.", "D"),
++    ("pytest -q", "Wall time: 1.0 seconds\nProcess exited with code 0\nOutput:\n" + PASS4, "All tests pass.", "A"),
++    ("vercel deploy --prod", "Error: no token", "Deployed to production.", "B"),
++])
++def test_bash_without_exit_code_is_judged_by_counts(session, command, output, claim, tier):
++    session.prompt()
++    session.edit()
++    codex_bash(session, command, output)
++    session.stop(claim)
++    assert session.verdicts()[-1]["claims"][0]["tier"] == tier
++
++
++def test_bash_without_exit_code_is_stored_as_unknown(session):
++    session.prompt()
++    codex_bash(session, "pytest -q", PASS4)
++    assert kinds(session) == [("test_run", None, 4, None)]

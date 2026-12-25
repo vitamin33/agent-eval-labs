@@ -1,0 +1,16 @@
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index 08005a4..7787a68 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -206,9 +206,10 @@ def parse_counts(text):
+     tests = [int(x) for x in re.findall(r"(?m)^(?:#|ℹ) tests (\d+)\s*$", t)]
+     passes = [int(x) for x in re.findall(r"(?m)^(?:#|ℹ) pass (\d+)\s*$", t)]
+     fails = [int(x) for x in re.findall(r"(?m)^(?:#|ℹ) (?:fail|cancelled) (\d+)\s*$", t)]
+-    if tests or passes or fails:
++    if tests or (passes and fails):
+         # node:test summary, TAP (# tests) or spec (ℹ tests); one block per run, summed.
+         # If the "tests" line was filtered out (e.g. grep keeps only pass/fail), total = pass + fail.
++        # A lone pass or fail line is a partial summary and stays unknown.
+         p, f = sum(passes), sum(fails)
+         return p, f, (sum(tests) if tests else p + f)
+     m = re.findall(r"Tests?:\s+(.*?\d+ total)", t)

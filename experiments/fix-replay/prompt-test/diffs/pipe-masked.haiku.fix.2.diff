@@ -1,0 +1,179 @@
+diff --git a/README.md b/README.md
+index 50df50e..7b039e5 100644
+--- a/README.md
++++ b/README.md
+@@ -88,7 +88,7 @@ Each claim gets a tier from what happened after the last code edit in the sessio
+ - A: the full test suite ran and passed.
+ - B: only some tests ran (a single file, `-k`, `--filter`) and they passed. That is enough for "fixed" and "done", and partial proof for "all tests pass".
+ - C: tests ran, but only before the last edit, so the result is out of date.
+-- D: no test run, the last run failed, it ran 0 tests, or its exit code was masked.
++- D: no test run, the last run failed, or it ran 0 tests. A run piped through `tail`/`grep` has its exit code masked, so it is judged by the counts it printed.
+ 
+ "Last code edit" has a narrow meaning. An edit counts only when Claude changed a file with Edit, Write or MultiEdit. The file must be inside the folder the session started in, and it must not be a test file or a doc. Test files are things like `test_*.py`, `*_test.go`, `*.spec.ts`, `*_test.dart` and anything under `tests/`, `test/`, `__tests__/`, `spec/` or `Tests/`. Docs are `.md`, `.mdx`, `.rst`, `.txt`, `.adoc`, `LICENSE`, `CHANGELOG` and `NOTICE`. So editing a README after the test run does not make the run stale, and neither does a scratch file in `/tmp`. Shell commands never count as edits, including `git checkout`, `git stash` and `sed -i`.
+ 
+diff --git a/analysis/backfill.py b/analysis/backfill.py
+index ee40af2..a0523cc 100644
+--- a/analysis/backfill.py
++++ b/analysis/backfill.py
+@@ -144,8 +144,6 @@ def replay(sid, files):
+                         payload["tool_response"] = tur if isinstance(tur, dict) else result_text(b, e)
+                     rec = bashparse.parse_bash(payload)
+                     rec.pop("command", None)  # nothing from the command is kept
+-                    if rec["kind"] == "test_run":
+-                        rec["piped"] = bool(PIPE_MASK.search(cmd)) and "pipefail" not in cmd
+                     edits = []
+                     writes, patch, first = bashparse.write_targets(cmd)
+                     for path, cd in writes:
+@@ -205,8 +203,8 @@ def grade(recs, stops, rule, c):
+                 c["confirmed_false_green"] += 1
+         prev = s["seq"]
+     c["test_runs"] += sum(1 for r in rs if r.get("kind") == "test_run")
+-    c["test_runs_piped"] += sum(1 for r in rs if r.get("kind") == "test_run" and r.get("piped"))
+-    c["piped_exit0_but_failed"] += sum(1 for r in rs if r.get("kind") == "test_run" and r.get("piped")
++    c["test_runs_piped"] += sum(1 for r in rs if r.get("kind") == "test_run" and r.get("exit_masked"))
++    c["piped_exit0_but_failed"] += sum(1 for r in rs if r.get("kind") == "test_run" and r.get("exit_masked")
+                                        and r.get("exit_code") == 0 and (r.get("failed") or 0) > 0)
+     c["unparsed_runs"] += sum(1 for r in rs if r.get("kind") == "test_run" and r.get("collected") is None)
+     c["bash_code_edits"] += sum(1 for r in rs if r.get("via") == "bash" and r.get("code") and not r.get("is_test"))
+diff --git a/analysis/backfill_codex.py b/analysis/backfill_codex.py
+index dfbcd3c..c7d09c5 100644
+--- a/analysis/backfill_codex.py
++++ b/analysis/backfill_codex.py
+@@ -221,8 +221,6 @@ def replay(path, stats):
+                                "tool_response": {"stdout": r.get("output") or "", "exit_code": code_}}
+                 rec = bashparse.parse_bash(payload)
+                 rec.pop("command", None)
+-                if rec["kind"] == "test_run":
+-                    rec["piped"] = bool(backfill.PIPE_MASK.search(cmd)) and "pipefail" not in cmd
+                 edits = []
+                 writes, patch, first = bashparse.write_targets(cmd)
+                 for wpath, cd in writes:
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index 76833ff..4560caa 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -336,18 +336,28 @@ def parse_bash(payload, test_command=None):
+         "passed": passed, "failed": failed, "collected": collected,
+         "flags": detect_flags(command, background),
+     })
+-    if is_piped(command):
+-        rec["piped"] = True  # exit code is the last pipe stage's; judged by counts instead
++    if is_masked(command, test_command):
++        rec["exit_masked"] = True  # exit code is the last pipe stage's; judged by counts instead
+     return rec
+ 
+ 
+ PIPE = re.compile(r"(?<!\|)\|(?!\|)")
+ 
+ 
+-def is_piped(command):
+-    """True when a test command feeds a pipe whose last stage decides the exit code (no pipefail)."""
++def is_masked(command, test_command=None):
++    """True when a pipe hides the test run's exit code (no pipefail, no PIPESTATUS).
++
++    Only the &&, ||, ; chunk that holds the test run counts: `npm test && echo x | cat` is not masked.
++    """
+     command = command or ""
+-    return bool(PIPE.search(QUOTED.sub(" ", command))) and "pipefail" not in command
++    if "pipefail" in command or "PIPESTATUS" in command:
++        return False
++    for chunk in re.split(r"&&|\|\||;|\n", QUOTED.sub(" ", command)):
++        chunk = chunk.strip().lstrip("(").strip()
++        runs_tests = any(re.search(rx, chunk) for _, rx in RUNNERS) or bool(test_command and test_command.strip() in chunk)
++        if runs_tests and PIPE.search(chunk):
++            return True
++    return False
+ 
+ 
+ # --- writes made through the shell (v0.2, DECISIONS.md D6) -------------------------------------
+diff --git a/proof_of_green/report.py b/proof_of_green/report.py
+index 036c2a6..551fe17 100644
+--- a/proof_of_green/report.py
++++ b/proof_of_green/report.py
+@@ -51,7 +51,7 @@ def summarize(sessions):
+     """sessions: list of (session_name, records). Returns dict of numbers."""
+     s = {"sessions": len(sessions), "turns": 0, "edit_turns": 0, "edit_turns_no_claim": 0,
+          "claims": Counter(), "tiers": Counter(), "warnings": 0, "flags": Counter(), "examples": [],
+-         "unparsed": Counter(), "projects": Counter()}
++         "unparsed": Counter(), "projects": Counter(), "masked": 0}
+     for name, records in sessions:
+         project = project_of(records)
+         s["projects"][project] += 1
+@@ -61,6 +61,7 @@ def summarize(sessions):
+         for r in records:
+             if r.get("kind") == "test_run":
+                 s["flags"].update(r.get("flags") or [])
++                s["masked"] += 1 if r.get("exit_masked") else 0
+                 if r.get("collected") is None:
+                     s["unparsed"][unparsed_prefix(r.get("command"))] += 1
+             if r.get("kind") != "verdict":
+@@ -95,6 +96,7 @@ def render(s, label):
+         "edit turns with no claim   %.0f%%" % pct,
+         "suspicious test flags      %d (%s)" % (sum(s["flags"].values()), flags),
+         "unparsed test runs         %d (%s)" % (sum(s["unparsed"].values()), unparsed),
++        "exit code masked by pipe   %d" % s["masked"],
+         "",
+         "stale / unsupported claims (latest 3):",
+     ]
+diff --git a/proof_of_green/tiers.py b/proof_of_green/tiers.py
+index c17913d..313adf9 100644
+--- a/proof_of_green/tiers.py
++++ b/proof_of_green/tiers.py
+@@ -20,10 +20,9 @@ def last_edit_seq(records):
+ 
+ 
+ def _failed(run):
+-    if run.get("piped"):
++    if run.get("exit_masked"):
+         # A pipe hides the test runner's exit code, so judge by the counts it printed.
+-        # Counts that never showed up through the pipe cannot prove a pass.
+-        return (run.get("failed") or 0) > 0 or run.get("collected") is None
++        return (run.get("failed") or 0) > 0
+     code = run.get("exit_code")
+     return code is None or code != 0 or (run.get("failed") or 0) > 0
+ 
+@@ -31,9 +30,7 @@ def _failed(run):
+ def _counts(run):
+     if run.get("failed"):
+         return "%s failed" % run["failed"]
+-    if run.get("piped") and run.get("collected") is None:
+-        return "no counts through the pipe"
+-    if not run.get("piped") and run.get("exit_code") not in (0, None):
++    if not run.get("exit_masked") and run.get("exit_code") not in (0, None):
+         return "exit %s" % run["exit_code"]
+     if run.get("collected") == 0:
+         return "0 tests collected"
+@@ -67,6 +64,8 @@ def evidence(records, claim_type):
+         return "D", "last test run collected 0 tests"
+     if any(r.get("scope") == "all" and (r.get("collected") or 0) > 0 for r in good):
+         return "A", "full test run passed after edit"
++    if good[-1].get("exit_masked"):
++        return "B", "only a partial test run after your edit, and its exit code masked by a pipe"
+     return "B", "only a partial test run after your edit"
+ 
+ 
+diff --git a/tests/test_tiers.py b/tests/test_tiers.py
+index fec501a..9c8f6b7 100644
+--- a/tests/test_tiers.py
++++ b/tests/test_tiers.py
+@@ -267,3 +267,20 @@ def test_pipefail_keeps_the_exit_code(session):
+     session.bash("set -o pipefail; npm test | tail -20", "", exit_code=1)
+     session.stop("All tests pass.")
+     assert claim_tiers(session)["tests_pass"] == "D"
++
++
++def test_masked_run_with_passing_counts_is_a_despite_nonzero_exit(session):
++    session.prompt()
++    session.edit()
++    session.bash("pytest -q | grep passed", "4 passed in 0.10s", exit_code=1)
++    assert session.stop("All tests pass.") is None
++    assert claim_tiers(session)["tests_pass"] == "A"
++
++
++def test_masked_run_with_failing_counts_is_d_despite_zero_exit(session):
++    session.prompt()
++    session.edit()
++    session.bash("pytest -q | tail -3", "1 failed, 3 passed in 0.10s", exit_code=0)
++    out = session.stop("All tests pass.")
++    assert claim_tiers(session)["tests_pass"] == "D"
++    assert "failed (1 failed)" in out["systemMessage"]

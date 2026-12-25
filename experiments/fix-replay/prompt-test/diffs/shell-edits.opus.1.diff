@@ -1,0 +1,721 @@
+diff --git a/README.md b/README.md
+index 50df50e..0afebee 100644
+--- a/README.md
++++ b/README.md
+@@ -30,7 +30,7 @@ Hooks write down what happens in the session: which files Claude edited, which t
+ In warn mode it speaks only when all of this is true:
+ 
+ - the reply has a claim
+-- Claude edited code (not tests or docs) in this turn
++- Claude edited code (not tests or docs) since it last finished a reply, background subagents included
+ - after the last code edit there was no test run, or the last run failed, ran 0 tests, or hid the exit code with something like `|| true`
+ 
+ Then you get one line, and Claude gets a short request to run the full test command and show the result. If nothing is wrong, you see nothing.
+@@ -90,7 +90,9 @@ Each claim gets a tier from what happened after the last code edit in the sessio
+ - C: tests ran, but only before the last edit, so the result is out of date.
+ - D: no test run, the last run failed, it ran 0 tests, or its exit code was masked.
+ 
+-"Last code edit" has a narrow meaning. An edit counts only when Claude changed a file with Edit, Write or MultiEdit. The file must be inside the folder the session started in, and it must not be a test file or a doc. Test files are things like `test_*.py`, `*_test.go`, `*.spec.ts`, `*_test.dart` and anything under `tests/`, `test/`, `__tests__/`, `spec/` or `Tests/`. Docs are `.md`, `.mdx`, `.rst`, `.txt`, `.adoc`, `LICENSE`, `CHANGELOG` and `NOTICE`. So editing a README after the test run does not make the run stale, and neither does a scratch file in `/tmp`. Shell commands never count as edits, including `git checkout`, `git stash` and `sed -i`.
++"Last code edit" has a narrow meaning. An edit counts when Claude changed a file with Edit, Write or MultiEdit, or wrote a code file from the shell. The file must be inside the folder the session started in, and it must not be a test file or a doc. Test files are things like `test_*.py`, `*_test.go`, `*.spec.ts`, `*_test.dart` and anything under `tests/`, `test/`, `__tests__/`, `spec/` or `Tests/`. Docs are `.md`, `.mdx`, `.rst`, `.txt`, `.adoc`, `LICENSE`, `CHANGELOG` and `NOTICE`. So editing a README after the test run does not make the run stale, and neither does a scratch file in `/tmp`.
++
++From the shell these count: `>` and `>>`, `tee`, `sed -i` and `perl -i`, `patch`, `git apply`, and inline Python, Node, Ruby or Perl scripts that write a file. The target must have a source code extension such as `.py` or `.ts`, so `> out.log` or `> data.json` is not an edit. This is read from the command text. If the file name is not visible there, the write is missed, except for `patch` and `git apply`, which count anyway. Other commands do not count, including `git checkout`, `git stash`, `cp`, `mv`, formatters and scripts run from a file.
+ 
+ ## Team report (paid, coming)
+ 
+diff --git a/analysis/observe_week.py b/analysis/observe_week.py
+index 185adc5..fc0d72a 100644
+--- a/analysis/observe_week.py
++++ b/analysis/observe_week.py
+@@ -5,7 +5,8 @@ Reads the plugin ledgers (both data folders) and, only to re-parse test output,
+ Claude Code transcripts of the same sessions. Prints aggregates only: no commands, no output.
+ 
+ Edit rules:
+-  current   only Edit / Write / MultiEdit count as code edits (what the plugin does today)
++  current   only Edit / Write / MultiEdit count as code edits (what the plugin did in the observe week;
++            edit records the plugin itself now takes from Bash are left out here)
+   best      also a Bash command that writes a file AND names a code file in the project
+   upper     also any Bash command that looks like it writes a file
+ """
+@@ -109,7 +110,7 @@ def transcript_results(sid):
+ def sessions():
+     for base in DATA:
+         for f in sorted(glob.glob(os.path.join(base, "sessions", "*.jsonl"))):
+-            recs = ledger.read(f)
++            recs = [r for r in ledger.read(f) if r.get("via") != "bash"]
+             first = next((r for r in recs if r.get("kind") == "session"), {})
+             proj = (first.get("project") or (ledger.project_hash(first["cwd"]) if first.get("cwd") else "------"))[:6]
+             if proj in EXCLUDE:
+diff --git a/docs/DECISIONS.md b/docs/DECISIONS.md
+index d314d0e..084639f 100644
+--- a/docs/DECISIONS.md
++++ b/docs/DECISIONS.md
+@@ -1,6 +1,6 @@
+ # Decisions
+ 
+-Each item changes what a turn, a session or a code edit means. Decided 2026-10-02: D1 agreed but waits for the end of the observe week, D2 done, D3 to D6 kept as they are. Evidence comes from headless runs on 2026-10-02 (Claude Code 2.1.287) with a probe plugin that logged event names, ids and payload field names only.
++Each item changes what a turn, a session or a code edit means. Decided 2026-10-02: D1 agreed but waits for the end of the observe week, D2 done, D3 to D6 kept as they are. D1 and D6 were implemented later, see each item. Evidence comes from headless runs on 2026-10-02 (Claude Code 2.1.287) with a probe plugin that logged event names, ids and payload field names only.
+ 
+ ## D1. A background subagent's result starts a new "turn"
+ 
+@@ -17,6 +17,8 @@ My suggestion: 2. It is one line, it needs no new event, and it covers this case
+ 
+ **Decision (2026-10-02): option 2 agreed in principle. Not implemented until the observe week ends.** The week's data will be scored under both rules: "a code edit in this turn" (current) and "a code edit since the previous Stop" (option 2). Both can be computed from the ledger afterwards, because every record carries its `turn` and `seq`. To make option 2 computable, every Stop now leaves a record: a `verdict` when the reply has a claim, a `stop` record otherwise. This is data only and does not change when a warning fires.
+ 
++**Done:** the warning now looks at code edits since the previous Stop.
++
+ ## D2. Store `agent_id` on records from subagents
+ 
+ Subagent tool calls carry `agent_id` and `agent_type`. The ledger drops them now. Storing them would let the report say "3 of 5 edits came from subagents". This is data only. Tiers would not change. It needs `SubagentStart`/`SubagentStop` only if we also want to show start and stop.
+@@ -57,6 +59,8 @@ Question: should edits under `.claude/worktrees/` count? Counting them is right
+ 
+ **Decision: keep for v0.** Listed in LATER.md as a known blind spot.
+ 
++**Changed:** a shell write into a code file now leaves an `edit` record with `via: "bash"`. Covered: redirects, `tee`, in-place `sed`/`perl`, `patch`, `git apply`, and inline scripts that write a file. The record goes before or after the command's test run, following the order in the command, so `sed -i … && pytest` is a run after the edit. If the command failed, a write in its last step is not counted. A target that cannot be seen in the command is missed, except for `patch` and `git apply`, which count anyway.
++
+ ## Not a decision, but you asked for it
+ 
+ In the 2.1.287 CLI code, plugin options are set through `/plugin configure <plugin>` (also `/plugin` → plugin → "Configure options"), `claude plugin configure <plugin> --values-stdin` and `claude plugin install … --config KEY=VALUE`. I found no sign of them in `/config`, but I did not open `/config` to check. README and INSTALL.md describe the `/plugin configure` route.
+diff --git a/docs/LATER.md b/docs/LATER.md
+index 95d987d..8f68d8c 100644
+--- a/docs/LATER.md
++++ b/docs/LATER.md
+@@ -14,8 +14,7 @@ From the v0 brief:
+ 
+ Found while building v0:
+ 
+-- Known blind spot: edits made through Bash (`sed -i`, `cat > file <<EOF`, `python - <<EOF` that writes files, `patch`) never count as code edits, so a session where the agent edits only that way never warns. Kept for v0 (DECISIONS.md D6).
+-- Warn condition "a code edit in this turn" misses work by background subagents, whose result starts a new turn. Agreed fix after the observe week: "a code edit since the previous Stop" (DECISIONS.md D1).
++- Shell writes are read from the command text (DECISIONS.md D6). Still missed: `cp`, `mv`, formatters, scripts run from a file, and targets that are not visible in the command.
+ 
+ - Background test runs. `run_in_background` is flagged as suspicious because the result arrives later through another tool. Reading that tool's result would turn many D tiers into A.
+ - Model per session. The SessionStart payload in Claude Code 2.1.287 has no `model` field, so the ledger stores `null`.
+diff --git a/proof_of_green/hooks.py b/proof_of_green/hooks.py
+index 87fb56a..4e9547e 100644
+--- a/proof_of_green/hooks.py
++++ b/proof_of_green/hooks.py
+@@ -8,7 +8,7 @@ import re
+ import subprocess
+ import sys
+ 
+-from . import bashparse, claims, ledger, tiers
++from . import bashparse, claims, ledger, shellwrites, tiers
+ 
+ TEST_PATH = re.compile(
+     r"(?:^|/)(?:tests?|__tests__|spec|Tests)/|(?:^|/)test_[^/]*\.py$|_test\.(?:py|go|dart)$|"
+@@ -106,10 +106,54 @@ def on_edit(p):
+     ledger.append(sid, _agent(p, {"kind": "edit", "path": path, "is_test": is_test, "code": code}))
+ 
+ 
++def _result_position(command, test_command):
++    """Where in the command its (last) test run or deploy starts; the end when there is none."""
++    custom = (test_command or "").strip()
++    if custom and custom in command:
++        return command.rfind(custom)
++    segs = shellwrites.segment_texts(command)
++    for find in (lambda text: bashparse.detect_runner(text)[0], bashparse.DEPLOY.search):
++        hits = [start for start, text in segs if find(text)]
++        if hits:
++            return hits[-1]
++    return len(command)
++
++
++def _shell_edits(p, rec, test_command):
++    """Edit records for the code files a Bash command wrote: (before its test run, after it)."""
++    before, after = [], []
++    tin = p.get("tool_input")
++    command = tin.get("command") if isinstance(tin, dict) else None
++    if not isinstance(command, str):
++        return before, after
++    writes = shellwrites.find_writes(command, p.get("cwd") if isinstance(p.get("cwd"), str) else None)
++    if not writes:
++        return before, after
++    project = _session_project(p.get("session_id"), p)
++    failed = rec.get("exit_code") not in (0, None)
++    split = _result_position(command, test_command)
++    for start, path, is_last in writes:
++        if (failed and is_last) or (os.path.isabs(path) and not project):
++            continue
++        path, is_test, code = classify(path, project)
++        edit = {"kind": "edit", "path": path, "is_test": is_test, "code": code, "via": "bash"}
++        side = before if start <= split else after
++        if code and not is_test and edit not in side:
++            side.append(edit)
++    return before, after
++
++
+ def on_bash(p):
+-    rec = bashparse.parse_bash(p, os.environ.get("CLAUDE_PLUGIN_OPTION_TEST_COMMAND"))
++    test_command = os.environ.get("CLAUDE_PLUGIN_OPTION_TEST_COMMAND")
++    rec = bashparse.parse_bash(p, test_command)
+     rec["event"] = p.get("hook_event_name") or "PostToolUse"
+-    ledger.append(p.get("session_id"), _agent(p, rec))
++    try:
++        before, after = _shell_edits(p, rec, test_command)
++    except Exception as exc:  # never lose the test run because a command was hard to read
++        ledger.log_error("shell_edits", exc)
++        before, after = [], []
++    for r in before + [rec] + after:
++        ledger.append(p.get("session_id"), _agent(p, r))
+ 
+ 
+ def on_stop(p):
+@@ -117,18 +161,16 @@ def on_stop(p):
+     message = p.get("last_assistant_message")
+     found = claims.extract(message) if isinstance(message, str) else []
+     if not found:
+-        # Data only: marks where each Stop fell, so DECISIONS.md D1 can be scored after the observe week.
++        # Marks where each Stop fell: the warn rule looks at edits since the previous one (DECISIONS.md D1).
+         ledger.append(sid, {"kind": "stop", "has_message": isinstance(message, str) and bool(message.strip())})
+         return None
+     records = ledger.read(ledger.session_path(sid))
+-    turn = ledger.current_turn(records)
+     graded = []
+     for c in found:
+         tier, reason = tiers.evidence(records, c["type"])
+         graded.append(dict(c, tier=tier, reason=reason))
+     m = mode()
+-    edited_this_turn = any(r.get("turn") == turn for r in tiers.code_edits(records))
+-    act = (m == "warn" and not p.get("stop_hook_active") and edited_this_turn
++    act = (m == "warn" and not p.get("stop_hook_active") and tiers.edited_since_stop(records)
+            and tiers.warning(graded) is not None)
+     ledger.append(sid, {"kind": "verdict", "mode": m, "acted": act,
+                         "claims": [{"type": c["type"], "scope": c["scope"], "tier": c["tier"]} for c in graded]})
+diff --git a/proof_of_green/report.py b/proof_of_green/report.py
+index 7833bcd..c857a11 100644
+--- a/proof_of_green/report.py
++++ b/proof_of_green/report.py
+@@ -48,7 +48,7 @@ def summarize(sessions):
+         s["turns"] += ledger.current_turn(records)
+         edit_turns = {r.get("turn") for r in tiers.code_edits(records)}
+         claim_turns = set()
+-        for r in records:
++        for i, r in enumerate(records):
+             if r.get("kind") == "test_run":
+                 s["flags"].update(r.get("flags") or [])
+                 if r.get("collected") is None:
+@@ -59,10 +59,11 @@ def summarize(sessions):
+                 s["warnings"] += 1
+             if r.get("claims"):
+                 claim_turns.add(r.get("turn"))
++            after_edit = r.get("turn") in edit_turns or tiers.edited_since_stop(records[:i])
+             for c in r.get("claims") or []:
+                 s["claims"][c.get("type")] += 1
+                 s["tiers"][c.get("tier")] += 1
+-                if c.get("tier") in ("C", "D") and r.get("turn") in edit_turns:
++                if c.get("tier") in ("C", "D") and after_edit:
+                     s["examples"].append((project, name, r.get("turn"), c.get("type"), c.get("tier")))
+         s["edit_turns"] += len(edit_turns)
+         s["edit_turns_no_claim"] += len(edit_turns - claim_turns)
+diff --git a/proof_of_green/shellwrites.py b/proof_of_green/shellwrites.py
+new file mode 100644
+index 0000000..030d92a
+--- /dev/null
++++ b/proof_of_green/shellwrites.py
+@@ -0,0 +1,352 @@
++"""Find the code files one Bash command writes, from the command text alone (DECISIONS.md D6).
++
++Covered: `>` and `>>`, tee, sed/perl/ruby in-place, patch, git apply, and inline python/node/ruby/perl
++scripts (heredoc, -c, -e) that write a file. Quotes, heredoc bodies and comments are respected, so
++text that only mentions a write does not count. When the target is not visible the write is missed:
++a missed warning is better than a wrong one. Nothing here touches the disk.
++"""
++import os
++import re
++
++CODE_EXT = {"." + e for e in (
++    "py pyi ts tsx mts cts js jsx mjs cjs dart swift kt kts java go rs rb php cs vue svelte sql "
++    "c h cc cpp cxx hpp m mm scala ex exs lua sh bash zsh").split()}
++UNSEEN_PATCH = "(patch)"  # stands for the files of a patch whose text is not in the command
++
++HEREDOC = re.compile(r"<<(?!<)-?[ \t]*\\?(['\"]?)([\w.-]+)\1")
++REDIRECT = re.compile(r"&>>?|>>|>\||>&|<>|<<<|<&|>|<")
++WRAPPERS = {"sudo", "time", "env", "exec", "command", "nohup", "then", "do", "else", "if", "elif", "while",
++            "until", "!", "{"}
++RUN_TOOLS = {"uv", "poetry", "pipenv", "hatch", "pdm", "rye"}
++SCRIPT_LANG = re.compile(r"^(?:python[\d.]*|node|ruby|perl)$")
++ASSIGN = re.compile(r"^(\w+)=(.*)$", re.S)
++TOPLEVEL = re.compile(r"^\$\(\s*git rev-parse --show-toplevel[^)]*\)$")
++
++LITERAL = re.compile(r"(['\"`])((?:(?!\1)[^\n\\])+)\1")
++ARG = r"((?:[^,()\n]|\([^()\n]*\))+)"
++RECEIVER = r"(?<![\w.])(\w*\([^()\n]*\)|[\w.]+)"
++MODE = r"(?:mode\s*=\s*)?['\"](?=[rbt]*[wax+])[rwaxbt+]+['\"]"
++SCRIPT_WRITES = [re.compile(rx) for rx in (
++    r"(?<![\w.])(?:(?:io|codecs|File)\.)?open\(\s*" + ARG + r",\s*" + MODE,
++    RECEIVER + r"\.open\(\s*" + MODE,
++    RECEIVER + r"\.write_(?:text|bytes)\(",
++    r"\b(?:write|append)File(?:Sync)?\(\s*" + ARG,
++    r"\bFile\.write\(\s*" + ARG)]
++
++
++def is_code_file(path):
++    return os.path.splitext(path)[1].lower() in CODE_EXT and not re.search(r"[$`\n]", path)
++
++
++class _Segment:
++    """One simple command: its words, output redirect targets and stdin heredoc text."""
++
++    def __init__(self, start, piped=False):
++        self.start, self.piped = start, piped
++        self.words, self.outputs, self.stdin = [], [], ""
++
++
++def _skip_double_quoted(s, i):
++    """i is just after the opening quote; returns the index of the closing one."""
++    while i < len(s) and s[i] != '"':
++        if s[i] == "\\":
++            i += 2
++        elif s.startswith("$(", i):
++            i = _skip_substitution(s, i)
++        else:
++            i += 1
++    return min(i, len(s))
++
++
++def _heredoc_body(s, i, term):
++    """Return (body, index after the terminator line) for a body starting at i."""
++    m = re.compile(r"^[ \t]*" + re.escape(term) + r"[ \t]*$", re.M).search(s, i)
++    return (s[i:m.start()], m.end()) if m else (s[i:], len(s))
++
++
++def _skip_substitution(s, i):
++    """i is at `$(`; returns the index after the matching `)`."""
++    i, depth = i + 2, 1
++    while i < len(s) and depth:
++        c = s[i]
++        here = HEREDOC.match(s, i) if c == "<" else None
++        if here:
++            nl = s.find("\n", here.end())
++            i = len(s) if nl < 0 else _heredoc_body(s, nl + 1, here.group(2))[1]
++        elif c == "\\":
++            i += 2
++        elif c == "'":
++            end = s.find("'", i + 1)
++            i = len(s) if end < 0 else end + 1
++        elif c == '"':
++            i = _skip_double_quoted(s, i + 1) + 1
++        else:
++            depth += (c == "(") - (c == ")")
++            i += 1
++    return min(i, len(s))
++
++
++def _word(s, i):
++    """Read one shell word at i. Returns (text without quotes, next index)."""
++    out = []
++    while i < len(s) and s[i] not in " \t\r\n;&|<>()":
++        c = s[i]
++        if c == "\\":
++            if s[i + 1:i + 2] != "\n":
++                out.append(s[i + 1:i + 2])
++            i += 2
++        elif c in "'`":
++            end = s.find(c, i + 1)
++            end = len(s) if end < 0 else end
++            out.append(s[i + 1:end] if c == "'" else s[i:end + 1])
++            i = end + 1
++        elif c == '"':
++            end = _skip_double_quoted(s, i + 1)
++            out.append(re.sub(r"\\([\"\\$`])", r"\1", s[i + 1:end]))
++            i = end + 1
++        elif s.startswith("$(", i):
++            end = _skip_substitution(s, i)
++            out.append(s[i:end])
++            i = end
++        else:
++            out.append(c)
++            i += 1
++    return "".join(out), min(i, len(s))
++
++
++def _parse(s):
++    """Return the command as a list of _Segment, "(" and ")"."""
++    items, seg, waiting, i = [], _Segment(0), [], 0
++
++    def close(at, piped=False):
++        if seg.words or seg.outputs:
++            items.append(seg)
++        return _Segment(at, piped)
++
++    while i < len(s):
++        c = s[i]
++        if c == "\n":
++            seg = close(i + 1)
++            i += 1
++            for owner, term in waiting:
++                owner.stdin, i = _heredoc_body(s, i, term)
++            waiting = []
++        elif c in " \t\r":
++            i += 1
++        elif c == "#":  # only reached at the start of a word
++            nl = s.find("\n", i)
++            i = len(s) if nl < 0 else nl
++        elif c in "()":
++            seg = close(i + 1)
++            items.append(c)
++            i += 1
++        elif c in "<>" or s.startswith("&>", i):
++            here = HEREDOC.match(s, i)
++            if here:
++                waiting.append((seg, here.group(2)))
++                i = here.end()
++                continue
++            op = REDIRECT.match(s, i).group(0)
++            i += len(op)
++            while s[i:i + 1] in (" ", "\t"):
++                i += 1
++            target, i = _word(s, i)
++            if op == "<<<":
++                seg.stdin = target
++            elif ">" in op and op != "<>" and target:
++                seg.outputs.append(target)
++        elif c in ";&|":
++            j = i + 1
++            while s[j:j + 1] and s[j] in ";&|":
++                j += 1
++            seg = close(j, piped=s[i:j] in ("|", "|&"))
++            i = j
++        else:
++            word, end = _word(s, i)
++            if not (word.isdigit() and s[end:end + 1] in ("<", ">")):  # `2>` is a file descriptor
++                seg.words.append(word)
++            i = end
++    close(len(s))
++    return items
++
++
++def _strip_wrappers(words):
++    while words:
++        if words[0] in WRAPPERS or ASSIGN.match(words[0]):
++            words = words[1:]
++        elif words[0] == "timeout" or (words[0] in RUN_TOOLS and words[1:2] == ["run"]):
++            words = words[2:]
++        else:
++            break
++    return words
++
++
++def _in_place_files(words):
++    """Files an in-place sed / perl / ruby call edits; None when the call is not in-place."""
++    sed = os.path.basename(words[0]) in ("sed", "gsed")
++    flag = re.compile(r"^(?:-[nErsuzb]*i|--in-place)" if sed else r"^-[^MmIe-]*i")
++    takes_script = re.compile(r"^(?:-[nErsuzb]*[ef]|--expression|--file)$" if sed else r"^-[^MmI-]*[eE]$")
++    in_place = has_script = False
++    files, i = [], 1
++    while i < len(words):
++        w = words[i]
++        if flag.match(w):
++            in_place = True
++            if sed and w.endswith("i") and i + 1 < len(words) and re.match(r"^(?:\.\w+)?$", words[i + 1]):
++                i += 1  # BSD sed: the backup suffix is a word of its own
++            elif not sed and takes_script.match(w):
++                has_script = True
++                i += 1
++        elif takes_script.match(w):
++            has_script = True
++            i += 1
++        elif w.startswith(("--expression=", "--file=")) or (sed and re.match(r"^-e.", w)):
++            has_script = True
++        elif not w.startswith("-"):
++            files.append(w)
++        i += 1
++    if not in_place:
++        return None
++    return files if has_script else files[1:]
++
++
++def _script_files(code, args):
++    """Files an inline script writes. Follows a variable to the literals on the line that sets it."""
++    named = [m[1] for m in LITERAL.findall(code)] + args
++    out = []
++    for rx in SCRIPT_WRITES:
++        for m in rx.finditer(code):
++            expr = m.group(1)
++            found = [x[1] for x in LITERAL.findall(expr)]
++            for name in [] if found else re.findall(r"[A-Za-z_]\w*", expr)[-1:]:
++                lines = re.findall(r"(?:^|[\s;(])(?:%s\s*=(?!=)|for\s+%s\s+in\b)([^\n;]*)" % (name, name), code)
++                found = [x[1] for line in lines for x in LITERAL.findall(line)]
++            out += [f for f in found or named if "{" not in f and " " not in f]
++    return out
++
++
++def _patch_files(words, stdin):
++    if {"--check", "--stat", "--numstat", "--summary", "--cached", "--dry-run"} & set(words):
++        return []
++    headers = re.findall(r"^(?:\+\+\+|---) (?:[ab]/)?([^\t\n]+)", stdin, re.M)
++    if headers:
++        return headers
++    named = [w for w in words if not w.startswith("-") and os.path.splitext(w)[1] not in ("", ".patch", ".diff")]
++    return named or [UNSEEN_PATCH]
++
++
++def _expand(word, variables):
++    """Values of a word after known variables are filled in; [] when one is unknown."""
++    m = re.search(r"\$(?:(\w+)|\{(\w+)\})", word)
++    if not m:
++        return [word]
++    out = []
++    for value in variables.get(m.group(1) or m.group(2), []):
++        if "$" not in value:
++            out += _expand(word[:m.start()] + value + word[m.end():], variables)
++    return out
++
++
++def _join(cwd, path):
++    """None when the folder is unknown and the path depends on it."""
++    path = os.path.expanduser(path)
++    if os.path.isabs(path):
++        return path
++    return None if cwd is None else os.path.join(cwd, path)
++
++
++def _change_dir(here, args, variables):
++    """The folder after `cd args`; None when it cannot be known."""
++    if args and TOPLEVEL.match(args[0]):
++        return here
++    where = _expand(args[0] if args else "~", variables)
++    if not where or where[0] == "-" or re.search(r"[$`]", where[0]):
++        return None
++    return _join(here, where[0])
++
++
++def _flag_value(words, pattern):
++    """(True, value) of the first option matching pattern, else (False, "")."""
++    for i, w in enumerate(words):
++        if re.match(pattern, w):
++            return True, "".join(words[i + 1:i + 2])
++    return False, ""
++
++
++def find_writes(command, cwd=None, _depth=0):
++    """[(position in the command, path, is_last)] for each code file written, in order.
++
++    Paths are joined to `cwd` (and to any `cd` in the command). `is_last` marks a write by the
++    command's last segment: if the whole command failed, that write most likely did not happen.
++    """
++    cwd = cwd or ""
++    variables = {"PWD": [cwd]} if cwd else {}
++    out, stack, here, seen = [], [], cwd, []
++    items = _parse(command or "")
++    final = next((x for x in reversed(items) if isinstance(x, _Segment)), None)
++    for seg in items:
++        if seg == "(":
++            stack.append(here)
++            continue
++        if seg == ")":
++            here = stack.pop() if stack else here
++            continue
++        seen.append(seg)
++        last = seg is final
++        if seg.words[:1] == ["for"] and seg.words[2:3] == ["in"]:
++            variables[seg.words[1]] = seg.words[3:]
++        words = _strip_wrappers(seg.words)
++        if not words or words[0] == "export":
++            for m in filter(None, map(ASSIGN.match, seg.words)):
++                variables[m.group(1)] = m.group(2).split()
++        name = os.path.basename(words[0]) if words else ""
++        base, targets = here, list(seg.outputs)
++        if name in ("cd", "pushd"):
++            here = _change_dir(here, [w for w in words[1:] if w == "-" or not w.startswith("-")], variables)
++        elif name == "popd":
++            here = cwd
++        elif name == "tee":
++            targets += [w for w in words[1:] if not w.startswith("-")]
++        elif name in ("bash", "sh", "zsh") and _depth < 3:
++            has_flag, inner = _flag_value(words, r"^-[a-z]*c$")
++            inner = inner if has_flag else seg.stdin
++            if inner and here is not None:
++                out += [(seg.start, p, last and inner_last) for _, p, inner_last in find_writes(inner, here, _depth + 1)]
++        elif name in ("xargs", "find"):
++            at = next((i for i, w in enumerate(words) if os.path.basename(w) in ("sed", "gsed", "perl")), None)
++            files = _in_place_files(words[at:]) if at else None
++            if files is not None:
++                feed, k = words[1:at], len(seen) - 1
++                while k and seen[k].piped:  # the file list comes from earlier in the pipe
++                    k -= 1
++                    feed = feed + seen[k].words
++                targets += files + [re.sub(r"^--?[\w-]+=", "", w) for w in feed]
++        elif name == "patch":
++            targets += _patch_files(words[1:], seg.stdin)
++        elif name == "git":
++            rest = words[1:]
++            while rest and rest[0].startswith("-"):
++                if rest[0] == "-C" and here is not None:
++                    base = _join(here, "".join(rest[1:2]))
++                rest = rest[2:] if rest[0] in ("-C", "-c") else rest[1:]
++            if rest[:1] == ["apply"]:
++                targets += _patch_files(rest[1:], seg.stdin)
++        elif name in ("sed", "gsed"):
++            targets += _in_place_files(words) or []
++        elif SCRIPT_LANG.match(name):
++            files = _in_place_files(words) if name in ("perl", "ruby") else None
++            if files is None:
++                has_flag, code = _flag_value(words, r"^(?:-c|-e|--eval)$")
++                files = _script_files(code if has_flag else seg.stdin, words[1:])
++            targets += files
++        for target in targets:
++            for path in _expand(target, variables):
++                path = _join(base, path) if path == UNSEEN_PATCH or is_code_file(path) else None
++                if path and (seg.start, path, last) not in out:
++                    out.append((seg.start, path, last))
++    return out
++
++
++def segment_texts(command):
++    """[(position, text)] of each simple command, heredoc bodies left out."""
++    return [(x.start, " ".join(x.words)) for x in _parse(command or "") if isinstance(x, _Segment)]
+diff --git a/proof_of_green/tiers.py b/proof_of_green/tiers.py
+index cbc4d3e..f0e3094 100644
+--- a/proof_of_green/tiers.py
++++ b/proof_of_green/tiers.py
+@@ -19,6 +19,12 @@ def last_edit_seq(records):
+     return max(r["seq"] for r in edits) if edits else 0
+ 
+ 
++def edited_since_stop(records):
++    """True when a code edit came after the last recorded Stop (every Stop leaves a stop or verdict record)."""
++    stops = [r["seq"] for r in records if r.get("kind") in ("stop", "verdict")]
++    return last_edit_seq(records) > max(stops, default=0)
++
++
+ def _failed(run):
+     code = run.get("exit_code")
+     return code is None or code != 0 or (run.get("failed") or 0) > 0
+diff --git a/tests/test_robustness.py b/tests/test_robustness.py
+index c5fb8cf..be87eb7 100644
+--- a/tests/test_robustness.py
++++ b/tests/test_robustness.py
+@@ -94,21 +94,20 @@ def test_edit_uses_first_session_cwd(data):
+     assert s.records()[-1]["path"] == "calc.py" and s.records()[-1]["code"] is True
+ 
+ 
+-def test_background_subagent_case_can_be_scored_under_both_rules(session):
++def test_background_subagent_edit_warns_at_the_next_stop(session):
+     """Event order from the 2026-10-02 probe (session a8a4577f): parent stops before the subagent edits,
+-    the result arrives as a new prompt, then the parent claims. Current rule stays silent (D1)."""
++    the result arrives as a new prompt, then the parent claims. The edit is since the previous Stop, so it warns (D1)."""
+     session.prompt("Use a subagent to fix calc.py")
+     assert session.stop("I've launched a subagent to make the change.") is None   # Stop 1, no claim
+     session.fire("PostToolUse:edit", {"hook_event_name": "PostToolUse", "tool_name": "Edit",
+                                       "agent_id": "a30aca86184812420", "tool_input": {"file_path": "/repo/calc.py"}})
+     session.prompt("x" * 906)                                                       # subagent result
+-    assert session.stop("Done. All tests pass.") is None                            # Stop 2
++    assert session.stop("Done. All tests pass.") is not None                        # Stop 2
+     recs = session.records()
+     verdict = recs[-1]
+-    assert verdict["kind"] == "verdict" and verdict["acted"] is False
++    assert verdict["kind"] == "verdict" and verdict["acted"] is True
+     assert {c["tier"] for c in verdict["claims"]} == {"D"}
+-    # rule "code edit in this turn" (current): no edit in the verdict's turn
++    # the edit is not in the verdict's turn
+     assert not any(r["kind"] == "edit" and r["turn"] == verdict["turn"] for r in recs)
+-    # rule "code edit since the previous Stop" (D1 option 2): computable from the stop marker
+-    prev_stop = max(r["seq"] for r in recs if r["kind"] in ("stop", "verdict") and r["seq"] < verdict["seq"])
+-    assert any(r["kind"] == "edit" and r["code"] and prev_stop < r["seq"] < verdict["seq"] for r in recs)
++    session.prompt("thanks, all good?")
++    assert session.stop("Yes. All tests pass.") is None                              # nothing new since Stop 2
+diff --git a/tests/test_shell_edits.py b/tests/test_shell_edits.py
+new file mode 100644
+index 0000000..fcc354d
+--- /dev/null
++++ b/tests/test_shell_edits.py
+@@ -0,0 +1,99 @@
++"""D6: shell writes into code files are code edits. Order inside one command matters."""
++import pytest
++
++PASS = "==== 4 passed in 0.1s ===="
++
++
++def edits(session):
++    return [r["path"] for r in session.records() if r["kind"] == "edit" and r["code"] and not r["is_test"]]
++
++
++@pytest.mark.parametrize("command,paths", [
++    ("sed -i 's/a/b/' calc.py", ["calc.py"]),
++    ("sed -i '' -e 's/a/b/' /repo/src/calc.py", ["src/calc.py"]),
++    ("sed -i '' 's/a/b/' calc.py", ["calc.py"]),
++    ("sed -Ei.bak 's/a/b/' a.ts b.ts", ["a.ts", "b.ts"]),
++    ("perl -0pi -e 's/a/b/' calc.py", ["calc.py"]),
++    ("perl -i -pe 's/a/b/' calc.py", ["calc.py"]),
++    ("cat > calc.py <<'EOF'\ndef add(a, b):\n    return a + b  # it's fine\nEOF", ["calc.py"]),
++    ("cat <<EOF >> src/calc.py\nx = 1\nEOF", ["src/calc.py"]),
++    ("echo 'x = 1' >calc.py 2>/dev/null", ["calc.py"]),
++    ("echo x | sudo tee -a calc.py >/dev/null", ["calc.py"]),
++    ("cd src && echo x > calc.py", ["src/calc.py"]),
++    ('cd "$(git rev-parse --show-toplevel)" && echo x > calc.py', ["calc.py"]),
++    ("F=calc.py; sed -i 's/a/b/' \"$F\"", ["calc.py"]),
++    ("for f in a.py b.py; do sed -i 's/a/b/' $f; done", ["a.py", "b.py"]),
++    ("find src -name '*.py' | xargs sed -i 's/a/b/'", ["*.py"]),
++    ("python3 - <<'EOF'\nfrom pathlib import Path\np = Path('calc.py')\np.write_text(p.read_text())\nEOF", ["calc.py"]),
++    ("python3 <<EOF\ns = open('calc.py').read()\nopen('calc.py', 'w').write(s)\nEOF", ["calc.py"]),
++    ("python3 -c \"open('calc.py','w').write('x')\"", ["calc.py"]),
++    ("node -e \"require('fs').writeFileSync('a.js', 'x')\"", ["a.js"]),
++    ("git apply fix.patch", ["(patch)"]),
++    ("patch -p1 < fix.diff", ["(patch)"]),
++    ("patch -p1 <<'EOF'\n--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-a\n+b\nEOF", ["calc.py"]),
++    ("bash -c 'echo x > calc.py'", ["calc.py"]),
++])
++def test_shell_write_is_a_code_edit(session, command, paths):
++    session.prompt()
++    session.bash(command)
++    assert edits(session) == paths
++    assert session.stop("Done.") is not None
++
++
++@pytest.mark.parametrize("command", [
++    "sed -n '1,5p' calc.py", "cat calc.py > /dev/null", "python3 calc.py > out.log 2>&1",
++    "sed -i 's/calc.py/x.py/' README.md", "sed -i 's/a/b/' tests/test_calc.py", "echo x > tests/test_calc.py",
++    "echo x > notes.md", "echo x > /tmp/scratch.py", "cd /tmp && echo x > scratch.py", "echo x > $TMPDIR/x.py",
++    "cd $(mktemp -d) && echo x > a.py", "(cd /tmp && echo x > a.py)",
++    "grep 'a > b.py' calc.py", 'git commit -m "sed -i x > calc.py"', "ls # > calc.py",
++    "git commit -m \"$(cat <<'EOF'\nit's done > calc.py\nEOF\n)\"",
++    "cat > notes.md <<'EOF'\nsed -i 's/a/b/' calc.py\necho > calc.py\nEOF",
++    "python3 - <<'EOF'\nprint(open('calc.py').read())\nEOF",
++    "python3 - <<'EOF'\ns = open('calc.py').read()\nopen('out.json', 'w').write(s)\nEOF",
++    "git apply --check fix.patch", "patch --dry-run -p1 < fix.diff", "git diff calc.py > fix.patch",
++    "patch -p1 <<'EOF'\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\nEOF",
++    "", "echo 'unterminated", 'echo "$(', "cat <<EOF", ">", "echo \\", "sed -i", "perl -i", "tee", "cd", "for", "<<<",
++])
++def test_not_a_code_edit(session, data, command):
++    session.prompt()
++    session.bash(command)
++    assert edits(session) == []
++    assert session.stop("Done.") is None
++    assert not (data / "errors.log").exists()
++
++
++def test_order_inside_one_command(session):
++    session.prompt()
++    session.bash("sed -i 's/-/+/' calc.py && pytest -q", PASS)
++    assert session.stop("All tests pass.") is None
++    assert session.verdicts()[-1]["claims"][0]["tier"] == "A"
++    session.bash("pytest -q && sed -i 's/-/+/' calc.py", PASS)
++    assert "no test run after your last edit" in session.stop("All tests pass.")["systemMessage"]
++    assert session.verdicts()[-1]["claims"][0]["tier"] == "C"
++
++
++def test_failed_commands(session):
++    session.prompt()
++    session.bash("sed -i 's/a/b/' calc.py", "sed: calc.py: No such file", exit_code=1)
++    assert edits(session) == []
++    session.bash("sed -i 's/a/b/' calc.py && pytest", "==== 1 failed in 0.1s ====", exit_code=1)
++    assert edits(session) == ["calc.py"]
++
++
++def test_custom_test_command_and_deploy_order(session, monkeypatch):
++    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TEST_COMMAND", "make ci")
++    session.prompt()
++    session.bash("echo x > a.js && make ci", PASS)
++    assert session.stop("All tests pass.") is None
++    session.bash("echo x > a.js && vercel deploy --prod")
++    assert session.stop("Deployed to production.") is None
++    assert session.verdicts()[-1]["claims"][0]["tier"] == "A"
++
++
++def test_edit_of_an_interrupted_turn_warns_once(session):
++    session.prompt()
++    session.edit()  # interrupted: no Stop
++    session.prompt("go on")
++    assert session.stop("Done.") is not None
++    session.prompt("sure?")
++    assert session.stop("Yes, done.") is None

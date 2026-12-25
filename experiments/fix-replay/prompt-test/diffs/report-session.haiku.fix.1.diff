@@ -1,0 +1,41 @@
+diff --git a/proof_of_green/report.py b/proof_of_green/report.py
+index 34213ab..3b8342c 100644
+--- a/proof_of_green/report.py
++++ b/proof_of_green/report.py
+@@ -123,6 +123,11 @@ def main(argv):
+     data = None
+     if "--data" in argv and argv.index("--data") + 1 < len(argv):
+         data = argv[argv.index("--data") + 1]
++    session_id = None
++    if "--session" in argv and argv.index("--session") + 1 < len(argv):
++        session_id = argv[argv.index("--session") + 1]
++        if not session_id or session_id.startswith("${"):  # placeholder not substituted: use the default
++            session_id = None
+     bases = data_dirs(data)
+     files = []
+     for base in bases:
+@@ -132,13 +137,21 @@ def main(argv):
+     sessions = [(os.path.basename(f)[:-6], ledger.read(f)) for f in files]
+     recorded = [(name, records) for name, records in sessions if is_recorded(records)]
+     unrecorded = [name for name, records in sessions if not is_recorded(records)]
+-    if not recorded:
++    if session_id:
++        matches = [(name, records) for name, records in sessions if name.startswith(session_id)]
++        if not matches or not is_recorded(matches[-1][1]):
++            print("proof-of-green: session %s has no record: its start was never logged. "
++                  "Start it again with: claude --resume %s" % (session_id, session_id))
++            return 0
++        chosen = matches[-1:]
++    elif not recorded:
+         print("proof-of-green: no sessions recorded yet. Data folder: %s" % folders)
+         if unrecorded:
+             print("unrecorded sessions: %d (%s)" % (len(unrecorded), ", ".join(n[:8] for n in unrecorded[-3:])))
+         return 0
+-    # The current session is the newest recorded one; --all reads every session in every folder.
+-    chosen = sessions if "--all" in argv else recorded[-1:]
++    else:
++        # The current session is the newest recorded one; --all reads every session in every folder.
++        chosen = sessions if "--all" in argv else recorded[-1:]
+     summary = summarize(chosen)
+     summary["unrecorded"] = unrecorded
+     if len(chosen) > 1:

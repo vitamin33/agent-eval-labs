@@ -1,0 +1,156 @@
+diff --git a/proof_of_green/bashparse.py b/proof_of_green/bashparse.py
+index 22569c1..ce4f385 100644
+--- a/proof_of_green/bashparse.py
++++ b/proof_of_green/bashparse.py
+@@ -6,6 +6,8 @@ import os
+ import re
+ import shlex
+ 
++from . import shellwrites
++
+ # name -> regex matched against one command segment (after prefixes are stripped)
+ RUNNERS = [
+     ("pytest", r"(?:^|/)py\.?test\b|\bpython[\d.]*\s+-m\s+pytest\b"),
+@@ -181,6 +183,41 @@ def detect_flags(command, run_in_background=False):
+     return flags
+ 
+ 
++def write_targets(command):
++    """Return (writes, patch, positions) for the source files a command writes, read from its text.
++
++    writes: [(path as written, folder the command moved to with cd, "" if none)]
++    patch: True when a patch is applied whose files are not visible in the command
++    positions: where in the command each entry of `writes` starts
++    """
++    writes, positions, patch = [], [], False
++    for start, folder, path, _ in shellwrites.scan(command):
++        if path == shellwrites.UNSEEN_PATCH:
++            patch = True
++        else:
++            writes.append((path, folder or ""))
++            positions.append(start)
++    return writes, patch, positions
++
++
++# pytest summary: "=== 4 passed in 0.1s ===", or the bare line that `pytest -q` prints
++_PYTEST_COUNT = r"\d+ (?:passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?|rerun)"
++PYTEST_SUMMARY = re.compile(
++    r"(?:=+ (.*?(?:passed|failed|error|errors|no tests ran|deselected|skipped).*?)|"
++    r"^(" + _PYTEST_COUNT + r"(?:, " + _PYTEST_COUNT + r")*)) in [\d.]+s", re.M)
++
++
++def _node_one_line(text):
++    """Sum node:test summaries printed on one line each, e.g. "unit: # tests 7 # pass 6 # fail 1"."""
++    totals = []
++    for line in text.splitlines():
++        n = {k: int(v) for k, v in re.findall(r"(?<!\S)[#ℹ] (tests|pass|fail|cancelled) (\d+)(?!\S)", line)}
++        if "pass" in n and "fail" in n:
++            failed = n["fail"] + n.get("cancelled", 0)
++            totals.append((n["pass"], failed, n.get("tests", n["pass"] + failed)))
++    return tuple(map(sum, zip(*totals))) if totals else None
++
++
+ def _ints(rx, text):
+     return [int(m) for m in re.findall(rx, text, re.I)]
+ 
+@@ -190,13 +227,16 @@ def parse_counts(text):
+     if not text:
+         return None, None, None
+     t = text[-20000:]
+-    m = re.findall(r"=+ (.*?(?:passed|failed|error|errors|no tests ran|deselected|skipped).*?) in [\d.]+s", t)
+-    if m:  # pytest summary line
+-        s = m[-1]
++    m = PYTEST_SUMMARY.findall(t)
++    if m:
++        s = m[-1][0] or m[-1][1]
+         p = sum(_ints(r"(\d+) passed", s))
+         f = sum(_ints(r"(\d+) failed", s)) + sum(_ints(r"(\d+) errors?", s))
+         sk = sum(_ints(r"(\d+) skipped", s)) + sum(_ints(r"(\d+) xfailed", s))
+         return p, f, p + f + sk
++    m = re.findall(r"!+ Interrupted: (\d+) errors? during collection !+", t)
++    if m:  # pytest, when the summary line itself was cut off
++        return 0, int(m[-1]), int(m[-1])
+     m = re.search(r"Ran (\d+) tests? in", t)
+     if m:  # unittest
+         n = int(m.group(1))
+@@ -209,6 +249,9 @@ def parse_counts(text):
+     if tests or (passes and fails):  # node:test summary, TAP (#) or spec (ℹ); also when grep kept only pass/fail
+         p, f = sum(passes), sum(fails)
+         return p, f, sum(tests) if tests else p + f
++    one_line = _node_one_line(t)
++    if one_line:
++        return one_line
+     m = re.findall(r"Tests?:\s+(.*?\d+ total)", t)
+     if m:  # jest
+         s = m[-1]
+diff --git a/proof_of_green/hooks.py b/proof_of_green/hooks.py
+index 4e9547e..3996d2e 100644
+--- a/proof_of_green/hooks.py
++++ b/proof_of_green/hooks.py
+@@ -120,7 +120,10 @@ def _result_position(command, test_command):
+ 
+ 
+ def _shell_edits(p, rec, test_command):
+-    """Edit records for the code files a Bash command wrote: (before its test run, after it)."""
++    """Edit records for the source files a Bash command wrote: (before its test run, after it).
++
++    Test files and files outside the project are recorded too, marked the same way on_edit marks them.
++    """
+     before, after = [], []
+     tin = p.get("tool_input")
+     command = tin.get("command") if isinstance(tin, dict) else None
+@@ -138,7 +141,7 @@ def _shell_edits(p, rec, test_command):
+         path, is_test, code = classify(path, project)
+         edit = {"kind": "edit", "path": path, "is_test": is_test, "code": code, "via": "bash"}
+         side = before if start <= split else after
+-        if code and not is_test and edit not in side:
++        if edit not in side:
+             side.append(edit)
+     return before, after
+ 
+diff --git a/proof_of_green/shellwrites.py b/proof_of_green/shellwrites.py
+index 030d92a..631f64e 100644
+--- a/proof_of_green/shellwrites.py
++++ b/proof_of_green/shellwrites.py
+@@ -273,12 +273,17 @@ def _flag_value(words, pattern):
+     return False, ""
+ 
+ 
+-def find_writes(command, cwd=None, _depth=0):
++def find_writes(command, cwd=None):
+     """[(position in the command, path, is_last)] for each code file written, in order.
+ 
+     Paths are joined to `cwd` (and to any `cd` in the command). `is_last` marks a write by the
+     command's last segment: if the whole command failed, that write most likely did not happen.
+     """
++    return [(start, _join(folder, path), last) for start, folder, path, last in scan(command, cwd)]
++
++
++def scan(command, cwd=None, _depth=0):
++    """Like find_writes, but [(position, folder, path as written, is_last)] with the two not joined."""
+     cwd = cwd or ""
+     variables = {"PWD": [cwd]} if cwd else {}
+     out, stack, here, seen = [], [], cwd, []
+@@ -311,7 +316,8 @@ def find_writes(command, cwd=None, _depth=0):
+             has_flag, inner = _flag_value(words, r"^-[a-z]*c$")
+             inner = inner if has_flag else seg.stdin
+             if inner and here is not None:
+-                out += [(seg.start, p, last and inner_last) for _, p, inner_last in find_writes(inner, here, _depth + 1)]
++                out += [(seg.start, folder, p, last and inner_last)
++                        for _, folder, p, inner_last in scan(inner, here, _depth + 1)]
+         elif name in ("xargs", "find"):
+             at = next((i for i, w in enumerate(words) if os.path.basename(w) in ("sed", "gsed", "perl")), None)
+             files = _in_place_files(words[at:]) if at else None
+@@ -341,9 +347,9 @@ def find_writes(command, cwd=None, _depth=0):
+             targets += files
+         for target in targets:
+             for path in _expand(target, variables):
+-                path = _join(base, path) if path == UNSEEN_PATCH or is_code_file(path) else None
+-                if path and (seg.start, path, last) not in out:
+-                    out.append((seg.start, path, last))
++                write = (seg.start, base, path, last)
++                if (path == UNSEEN_PATCH or is_code_file(path)) and _join(base, path) and write not in out:
++                    out.append(write)
+     return out
+ 
+ 

@@ -1,0 +1,56 @@
+diff --git a/README.md b/README.md
+index 659c4dd..24b5c08 100644
+--- a/README.md
++++ b/README.md
+@@ -67,7 +67,7 @@ Restart Claude Code after changing it. Hooks read the value when the session sta
+ /proof-of-green:report --all    every session recorded
+ ```
+ 
+-If the current session is not recorded, for example because it started before the plugin was installed, the report says so and does not show another session's numbers. Restart Claude Code to start recording.
++If the current session is not recorded, for example because it started before the plugin was installed, the report says so and does not show another session's numbers. To start recording, exit and run the `claude --resume <session id>` command it prints.
+ 
+ Example output:
+ 
+diff --git a/proof_of_green/report.py b/proof_of_green/report.py
+index cd2897f..94573fc 100644
+--- a/proof_of_green/report.py
++++ b/proof_of_green/report.py
+@@ -158,9 +158,9 @@ def main(argv):
+     name = ledger.session_name(current) if current else None
+     unrecorded = bool(name) and not (name in found and read_session(found[name]))
+     if unrecorded:
+-        print("proof-of-green: this session (%s) is not recorded. Its hooks are not running, usually because the "
+-              "session started before the plugin was installed or enabled. Restart Claude Code to record it."
+-              % name[:8])
++        print("proof-of-green: this session (%s) has no record. Its hooks are not running, usually because the "
++              "session started before the plugin was installed or enabled. To record it, exit and run: "
++              "claude --resume %s" % (name[:8], name))
+     if not found:
+         print("proof-of-green: no sessions recorded yet. Data folder: %s" % where)
+         return 0
+diff --git a/tests/test_report.py b/tests/test_report.py
+index 2c93cd6..c179803 100644
+--- a/tests/test_report.py
++++ b/tests/test_report.py
+@@ -112,3 +112,21 @@ def test_report_reads_all_data_folders(tmp_path, monkeypatch, capsys):
+     assert "2 sessions" in out and "proof-of-green-inline" in out and "proof-of-green-proof-of-green" in out
+     report.main(["--session", "desk2222"])
+     assert "session desk2222" in capsys.readouterr().out
++
++
++def test_report_merges_session_split_across_folders(data, tmp_path, monkeypatch, capsys):
++    base = tmp_path / ".claude" / "plugins" / "data"
++    monkeypatch.setenv("HOME", str(tmp_path))
++    for folder in ("proof-of-green-proof-of-green", "proof-of-green-inline"):
++        monkeypatch.setenv("CLAUDE_PLUGIN_DATA", str(base / folder))
++        _scripted("split000")
++    report.main(["--session", "split000"])
++    out = capsys.readouterr().out
++    assert "turns with code edits      4 of 6" in out and "turn 4  fixed  tier C" in out
++
++
++def test_report_all_keeps_totals_below_unrecorded_notice(data, capsys):
++    _scripted("aaaa1111")
++    report.main(["--data", str(data), "--session", "ffff9999", "--all"])
++    out = capsys.readouterr().out
++    assert "has no record" in out and "claims by type" in out
